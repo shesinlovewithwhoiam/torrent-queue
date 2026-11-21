@@ -153,3 +153,41 @@ def init(to):
 
     click.echo(f"Config file written to {to}")
     
+
+
+@cli.group('test')
+def test_group():
+    pass
+
+
+@test_group.command('inspector')
+@click.argument('module')
+@click.option('-t', '--torrent', 'hash', default=None, help='Torrent hash. Default: the latest torrent with a stored snapshot.')
+@click.pass_context
+def test_inspector(ctx, module, hash):
+    q = prepare_worker(ctx, module, 'test-inspector')
+    try:
+        worker = q.inspect_worker()
+        hash, name, outcome = worker.test(hash)
+    except Exception as e:
+        click.secho(f"[ERROR] {e}", fg='red')
+        ctx.exit(1)
+    click.echo(f"{name} ({hash})")
+    fields = {k: (v.value if k == 'kind' else v) for k, v in outcome._asdict().items() if v is not None and v is not False}
+    click.echo(", ".join(f"{k}={v!r}" for k, v in fields.items()))
+
+
+@test_group.command('processor')
+@click.argument('module')
+@click.option('-t', '--torrent', 'hash', required=True, help='Torrent hash.')
+@click.pass_context
+def test_processor(ctx, module, hash):
+    q = prepare_worker(ctx, module, 'test-processor')
+    try:
+        worker = q.process_worker()
+        click.secho("Testing processor on this torrent. Its files and queue state are not touched by tq.", fg='yellow')
+        worker.test(hash)
+    except Exception as e:
+        click.secho(f"[ERROR] {e}", fg='red')
+        ctx.exit(1)
+    click.echo("Processor finished without error")

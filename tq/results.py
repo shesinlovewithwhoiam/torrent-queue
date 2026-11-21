@@ -2,16 +2,16 @@ import enum
 from typing import NamedTuple, Optional
 from collections.abc import Iterable
 import inspect
-from .actions import Action, Process, Reject, Select, Wait, WaitForCompletion
+from .actions import Action, Process, ProcessAfterCompletion, Reject, Select, Wait
 
-_ALLOWED = "Wait(seconds), WaitForCompletion(), Process(), Reject(reason), Select(files). Or, combine with a tuple, e.g. (Process(), Select(files))"
+_ALLOWED = "Wait(seconds), ProcessAfterCompletion(), Process(), Reject(reason), Select(files). Or, combine with a tuple, e.g. (Process(), Select(files))"
 
 
 class Kind(enum.StrEnum):
     CONTINUE = "continue"
     READY = "ready"
     REJECT = "reject"
-    WAIT_FOR_COMPLETION = "wait_for_completion"
+    PROCESS_AFTER_COMPLETION = "process_after_completion"
 
 
 class Outcome(NamedTuple):
@@ -48,9 +48,9 @@ def parse(result):
             if select is not None:
                 raise TypeError("Inspector returned more than one Select")
             select = item.files
-        elif isinstance(item, (Wait, WaitForCompletion, Process, Reject)):
+        elif isinstance(item, (Wait, ProcessAfterCompletion, Process, Reject)):
             if action is not None:
-                raise TypeError("Inspector returned more than one action. Actions are Wait(seconds), WaitForCompletion(), Process(), Reject(reason).")
+                raise TypeError("Inspector returned more than one action. Actions are Wait(seconds), ProcessAfterCompletion(), Process(), Reject(reason).")
             action = item
         else:
             raise TypeError(f"Inspector returned {item!r}. Return one of: {_ALLOWED}")
@@ -64,6 +64,6 @@ def parse(result):
         return Outcome(Kind.REJECT, reason=action.reason, keep_files=not action.delete)
     if isinstance(action, Process):
         return Outcome(Kind.READY, select=select)
-    if isinstance(action, WaitForCompletion):
-        return Outcome(Kind.WAIT_FOR_COMPLETION, select=select)
+    if isinstance(action, ProcessAfterCompletion):
+        return Outcome(Kind.PROCESS_AFTER_COMPLETION, select=select)
     return Outcome(Kind.CONTINUE, select=select, wait=action.seconds)

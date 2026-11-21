@@ -63,6 +63,11 @@ class ProcessInfo:
     magnet: str
     files: list[ProcessFile] = field(default_factory=list)
 
+def build_process_info(torrent, files, save_dir):
+    return ProcessInfo(
+        hash=torrent.hash, name=torrent.name, meta=torrent.meta, magnet=torrent.magnet,
+        files=[ProcessFile(f.file_id, f.filename, save_dir / f.filename, f.size) for f in files],
+    )
 
 class InspectorError(RuntimeError):
     pass
@@ -135,6 +140,8 @@ class Worker:
         raise NotImplementedError
 
 
+
+
 class InspectWorker(Worker):
     section = 'inspection'
 
@@ -198,6 +205,15 @@ class InspectWorker(Worker):
             s.commit()
         return written
 
+    def test(self, hash=None):
+        stmt = select(Torrent).where(Torrent.snapshot.is_not(None))
+        stmt = stmt.where(Torrent.hash == hash) if hash else stmt.order_by(Torrent.snapshot_at.desc()).limit(1)
+        with self.session() as s:
+            t = s.scalars(stmt).first()
+        if t is None:
+            raise LookupError(f"No stored snapshot for {hash}" if hash else "No torrent has a stored snapshot yet. Let the manager run first")
+        return t.hash, t.name, parse(self.fn(build_info(t.hash, t.meta, t.snapshot, self.save_dir)))
+
 
 class ProcessWorker(Worker):
     section = 'processing'
@@ -242,10 +258,7 @@ class ProcessWorker(Worker):
             self._held = row.hash
             files = s.scalars(select(File).where(File.hash == row.hash).order_by(File.file_id)).all()
 
-        return ProcessInfo(
-            hash=row.hash, name=row.name, meta=row.meta, magnet=row.magnet,
-            files=[ProcessFile(f.file_id, f.filename, self.save_dir / f.filename, f.size) for f in files],
-        )
+        return build_process_info(row, files, self.save_dir)
 
     def _process(self, info):
         try:
@@ -285,3 +298,13 @@ class ProcessWorker(Worker):
         except Exception:
             logger.warning(f"Failed to release {self._held}. It stays PROCESSING and will be marked FAILED on the next start")
         self._held = None
+
+    def test(self, hash):
+        with self.session() as s:
+            t = s.get(Torrent, hash)
+            if t is None:
+                raise LookupError(f"No torrent {hash}")
+            files = s.scalars(select(File).where(File.hash == hash).order_by(File.file_id)).all()
+        if not files:
+            raise LookupError(f"{hash} has no files yet. Only torrents that reached READY have them. Must run real inspector and pass the torrent first.")
+        return self.fn(build_process_info(t, files, self.save_dir))

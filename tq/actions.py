@@ -24,7 +24,7 @@ class Wait(Action):
 
 
 @dataclass(frozen=True)
-class WaitForCompletion(Action):
+class ProcessAfterCompletion(Action):
     pass
 
 @dataclass(frozen=True)

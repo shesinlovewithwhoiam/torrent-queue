@@ -5,7 +5,7 @@ from .actions import (
     Reject,
     Select,
     Wait,
-    WaitForCompletion,
+    ProcessAfterCompletion,
     Action,
     Actions
 )
@@ -25,7 +25,7 @@ __all__ = [
     'Process',
     'Reject',
     'Select',
-    'WaitForCompletion',
+    'ProcessAfterCompletion',
 
     'Action',
     'Actions',
