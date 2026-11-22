@@ -4,7 +4,7 @@ from .actions import (
     Process,
     Reject,
     Select,
-    Wait,
+    Sleep,
     ProcessAfterCompletion,
     Action,
     Actions
@@ -21,7 +21,7 @@ __all__ = [
     'QueueState',
     'TorrentManager',
 
-    'Wait',
+    'Sleep',
     'Process',
     'Reject',
     'Select',

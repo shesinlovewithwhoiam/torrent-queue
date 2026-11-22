@@ -14,13 +14,13 @@ class HasIndex(Protocol):
 
 
 @dataclass(frozen=True)
-class Wait(Action):
+class Sleep(Action):
     seconds: float
 
     def __post_init__(self):
         s = self.seconds
         if isinstance(s, bool) or not isinstance(s, (int, float)) or not 0 < s < math.inf:
-            raise TypeError(f"Wait needs a positive number of seconds, got {s!r}")
+            raise TypeError(f"Sleep needs a positive number of seconds, got {s!r}")
 
 
 @dataclass(frozen=True)

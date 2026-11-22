@@ -188,7 +188,7 @@ class InspectWorker(Worker):
             action=outcome.kind.value,
             reason=outcome.reason,
             action_snapshot_at=snapshot_at,
-            next_check_at=now + datetime.timedelta(seconds=outcome.wait) if outcome.kind == Kind.CONTINUE else None,
+            next_check_at=now + datetime.timedelta(seconds=outcome.sleep) if outcome.kind == Kind.CONTINUE else None,
         )
         if outcome.select is not None:
             values['select_files'] = list(outcome.select)

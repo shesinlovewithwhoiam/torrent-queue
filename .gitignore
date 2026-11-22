@@ -14,10 +14,11 @@ venv
 /data
 misc
 configs
-
+/tools
 
 
 myproject/
 
 *.p
 *.ipynb
+
