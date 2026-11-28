@@ -1,16 +1,20 @@
 import datetime
 import logging
+import math
 import os
 import signal
 import threading
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-from sqlalchemy import or_, select, update
+from sqlalchemy import select, update
+from collections.abc import Iterator
 
-from .models import File, QueueState, Torrent
-from .results import parse, Kind
+from .exceptions import Cancelled, Reject, Timeout
+from .models import ClientState, File, InspectionResult, QueueState, Torrent
+
 
 logger = logging.getLogger(__name__)
 
@@ -69,19 +73,14 @@ def build_process_info(torrent, files, save_dir):
         files=[ProcessFile(f.file_id, f.filename, save_dir / f.filename, f.size) for f in files],
     )
 
-class InspectorError(RuntimeError):
-    pass
-
-
 
 
 class Worker:
-    section: str = 'worker'
+    POLL = 0.5
 
     def __init__(self, config, session, fn):
         self.session = session
         self.fn = fn
-        self.poll = config.get(self.section, {}).get('poll', 0.5)
         self.save_dir = Path(os.path.abspath(os.path.expanduser(config['qbit']['save_path'])))
         self._stop = threading.Event()
 
@@ -104,7 +103,7 @@ class Worker:
             self._start()
             while not self._stop.is_set():
                 if not self.run_once():
-                    self._stop.wait(self.poll)
+                    self._stop.wait(self.POLL)
         except KeyboardInterrupt:
             logger.warning("Stopping now. Interrupted work will run again")
         finally:
@@ -141,83 +140,267 @@ class Worker:
 
 
 
+@dataclass
+class Run:
+    hash: str
+    name: Optional[str]
+    time_began: Optional[datetime.datetime]
+    meta: dict
+    cancel: threading.Event = field(default_factory=threading.Event)
+    cause: Optional[str] = None
+    timeout_msg: str = ""
+    completed_at: Optional[float] = None
+    timed_out_at: Optional[float] = None
+    thread: Optional[threading.Thread] = None
 
-class InspectWorker(Worker):
-    section = 'inspection'
+    def check(self):
+        if self.cancel.is_set():
+            if self.cause == 'deadline':
+                raise Timeout(self.timeout_msg)
+            raise Cancelled(self.cause)
 
-    def _start(self):
-        stmt = (
-            update(Torrent)
-            .where(Torrent.queue_state == QueueState.ACTIVE)
-            .values(next_check_at=datetime.datetime.now())
-            .execution_options(synchronize_session=False)
-        )
-        with self.session() as s:
-            s.execute(stmt)
-            s.commit()
 
-    def _next(self):
-        stmt = (
-            select(Torrent.hash, Torrent.snapshot, Torrent.snapshot_at, Torrent.meta)
-            .where(
-                Torrent.queue_state == QueueState.ACTIVE,
-                Torrent.snapshot_at.is_not(None),
-                or_(Torrent.action_snapshot_at.is_(None), Torrent.action_snapshot_at < Torrent.snapshot_at),
-            )
-            .order_by(Torrent.snapshot_at)
-            .limit(1)
-        )
-        with self.session() as s:
+def _fence(run):
+    return (
+        Torrent.hash == run.hash,
+        Torrent.queue_state == QueueState.ACTIVE,
+        Torrent.inspection.is_(None),
+        Torrent.time_began == run.time_began,
+    )
+
+
+def _file_indices(files):
+    try:
+        raw = list(files)
+    except TypeError:
+        raise TypeError(f"t.select needs an iterable of file indices, got {files!r}") from None
+    indices = []
+    for f in raw:
+        i = getattr(f, 'index', f)
+        if isinstance(i, bool) or not isinstance(i, int) or i < 0:
+            raise TypeError(f"t.select got an invalid file index: {f!r}")
+        indices.append(i)
+    if not indices:
+        raise TypeError("t.select needs at least one file. If you wanted to drop the torrent, raise tq.Reject(reason) instead.")
+    return sorted(set(indices))
+
+
+class Inspection:
+    POLL = 0.5
+
+    def __init__(self, run, session, save_dir):
+        self._run = run
+        self._session = session
+        self._save_dir = save_dir
+        self.hash = run.hash
+        self.meta = run.meta
+
+    def _latest(self):
+        self._run.check()
+        stmt = select(Torrent.snapshot, Torrent.meta, Torrent.queue_state, Torrent.time_began, Torrent.inspection).where(Torrent.hash == self.hash)
+        with self._session() as s:
             row = s.execute(stmt).one_or_none()
-        return tuple(row) if row else None
+        if (row is None or row.queue_state != QueueState.ACTIVE or row.inspection is not None
+                or row.time_began != self._run.time_began or row.snapshot is None):
+            raise Cancelled("torrent changed")
+        return row
 
-    def _process(self, claimed):
-        hash, snapshot, snapshot_at, meta = claimed
-        try:
-            outcome = parse(self.fn(build_info(hash, meta, snapshot, self.save_dir)))
-        except Exception as e:
-            name = snapshot['torrent'].get('name')
-            raise InspectorError(f"Inspector failed on {hash} ({name}): {e}") from e
+    def snapshot(self):
+        row = self._latest()
+        return build_info(self.hash, row.meta, row.snapshot, self._save_dir)
 
-        if not self._write(hash, snapshot_at, outcome):
-            logger.warning(f"{hash} changed while it was being checked. Discarding {outcome.kind} action")
+    def while_downloading(self) -> Iterator[Snapshot]:
+        last = None
+        while True:
+            snap = self.snapshot()
+            if snap.is_final:
+                return
+            progress = {f.index: f.progress for f in snap.files}
+            if progress != last:
+                last = progress
+                yield snap
+            else:
+                self.sleep(self.POLL)
 
-    def _write(self, hash, snapshot_at, outcome):
-        now = datetime.datetime.now()
-        values = dict(
-            action=outcome.kind.value,
-            reason=outcome.reason,
-            action_snapshot_at=snapshot_at,
-            next_check_at=now + datetime.timedelta(seconds=outcome.sleep) if outcome.kind == Kind.CONTINUE else None,
-        )
-        if outcome.select is not None:
-            values['select_files'] = list(outcome.select)
-        if outcome.keep_files:
-            values['keep_files'] = True
-        stmt = (
-            update(Torrent)
-            .where(Torrent.hash == hash, Torrent.queue_state == QueueState.ACTIVE, Torrent.snapshot_at == snapshot_at)
-            .values(**values)
-            .execution_options(synchronize_session=False)
-        )
-        with self.session() as s:
+    def wait_complete(self) -> Snapshot:
+        while not (snap := self.snapshot()).is_final:
+            self.sleep(self.POLL)
+        return snap
+
+    def raise_if_cancelled(self) -> None:
+        self._run.check()
+
+    def sleep(self, seconds):
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds < math.inf:
+            raise TypeError(f"t.sleep needs a positive number of seconds, got {seconds!r}")
+        self._run.check()
+        self._run.cancel.wait(seconds)
+        self._run.check()
+
+    def select(self, files):
+        row = self._latest()
+
+        indices = _file_indices(files)
+        have = {f['index'] for f in row.snapshot['files']}
+        missing = [i for i in indices if i not in have]
+        if missing:
+            span = f"indices {min(have)} to {max(have)}" if have else "no files"
+            raise ValueError(f"t.select got file indices that are not in this torrent: {missing}. It has {len(have)} files ({span})")
+
+        stmt = update(Torrent).where(*_fence(self._run)).values(select_files=indices).execution_options(synchronize_session=False)
+        with self._session() as s:
             written = s.execute(stmt).rowcount == 1
             s.commit()
+        if not written:
+            raise Cancelled("torrent changed")
+
+
+
+
+class InspectWorker(Worker):
+    SHUTDOWN_JOIN = 60
+
+    def __init__(self, config, session, fn):
+        super().__init__(config, session, fn)
+        cfg = config.get('inspection', {})
+        self.complete_grace = cfg.get('complete_grace', 600)
+        self.kill_after = cfg.get('kill_after', 60)
+        self._runs = {}
+        self._abandoned = []
+        self._warned = []
+
+    def run_once(self):
+        self._update()
+        return False
+
+    def _eligible(self):
+        stmt = select(Torrent.hash, Torrent.name, Torrent.time_began, Torrent.client_state, Torrent.meta).where(
+            Torrent.queue_state == QueueState.ACTIVE,
+            Torrent.inspection.is_(None),
+            Torrent.snapshot_at.is_not(None),
+        )
+        with self.session() as s:
+            return {r.hash: r for r in s.execute(stmt)}
+
+    def _update(self):
+        self._check_abandoned()
+        alive = {h for h, run in self._runs.items() if run.thread.is_alive()}
+        eligible = self._eligible()
+        now = time.monotonic()
+
+        for h, run in list(self._runs.items()):
+            row = eligible.get(h)
+            if h not in alive:
+                del self._runs[h]
+            elif row is None or row.time_began != run.time_began:
+                self._release(run, 'left')
+            elif row.client_state == ClientState.COMPLETED:
+                if run.completed_at is None:
+                    run.completed_at = now
+                elif run.timed_out_at is None: 
+                    if now - run.completed_at >= self.complete_grace:
+                        self._time_out(run, now)
+                elif now - run.timed_out_at >= self.kill_after:
+                    self._give_up(run)
+                    eligible.pop(h, None)
+
+        for h, row in eligible.items():
+            if h not in self._runs:
+                self._start_run(row)
+
+    def _start_run(self, row):
+        run = Run(row.hash, row.name, row.time_began, row.meta or {})
+        run.thread = threading.Thread(target=self._call, args=(run,), name=f"inspect-{row.hash[:8]}", daemon=True)
+        self._runs[row.hash] = run
+        logger.info(f"Inspecting {row.name} ({row.hash})")
+        run.thread.start()
+
+    def _time_out(self, run, now):
+        run.timed_out_at = now
+        run.timeout_msg = f"Inspection did not finish within {self.complete_grace:g}s of the download completing"
+        run.cause = 'deadline'
+        run.cancel.set()
+        logger.warning(f"{run.timeout_msg}. Telling the inspector to stop: {run.name} ({run.hash})")
+
+    def _give_up(self, run):
+        reason = f"{run.timeout_msg}, and it did not stop within {self.kill_after:g}s of being told to"
+        if self._finish(run, InspectionResult.FAILED, reason=reason):
+            logger.warning(f"{reason}: {run.name} ({run.hash})")
+        self._release(run, 'gave_up')
+
+    def _release(self, run, cause):
+        self._runs.pop(run.hash, None)
+        if run.cause != 'shutdown':
+            run.cause = cause
+        run.cancel.set()
+        self._abandoned.append(run.thread)
+
+    def _check_abandoned(self):
+        self._abandoned = [t for t in self._abandoned if t.is_alive()]
+        names = sorted(t.name for t in self._abandoned)
+        if names and names != self._warned:
+            logger.warning(f"{len(names)} inspector thread(s) were abandoned and are still running: {', '.join(names)}")
+        self._warned = names
+
+    def _call(self, run):
+        try:
+            result = self.fn(Inspection(run, self.session, self.save_dir))
+            if result is not None:
+                raise TypeError(f"Inspector returned {result!r}. Return nothing to clear the torrent, or raise tq.Reject(reason) to reject it.")
+        except Cancelled:
+            logger.info(f"Inspection cancelled ({run.cause}): {run.name} ({run.hash})")
+        except Timeout as e:
+            if self._finish(run, InspectionResult.FAILED, reason=str(e)):
+                logger.warning(f"{e}: {run.name} ({run.hash})")
+        except Reject as e:
+            if self._finish(run, InspectionResult.REJECTED, reason=e.reason, keep_files=not e.delete):
+                logger.info(f"Rejected: {e.reason}: {run.name} ({run.hash})")
+        except BaseException as e:
+            logger.exception(f"Inspector failed on {run.name} ({run.hash})")
+            reason = f"{type(e).__name__}: {e}".splitlines()[0]
+            self._finish(run, InspectionResult.FAILED, reason=reason, tb=traceback.format_exc())
+        else:
+            if self._finish(run, InspectionResult.CLEARED):
+                logger.info(f"Cleared: {run.name} ({run.hash})")
+
+    def _finish(self, run, result, reason=None, tb=None, keep_files=False):
+        values = dict(inspection=result.value)
+        if reason is not None:
+            values['reason'] = reason
+        if tb is not None:
+            values['traceback'] = tb
+        if keep_files:
+            values['keep_files'] = True
+        stmt = update(Torrent).where(*_fence(run)).values(**values).execution_options(synchronize_session=False)
+        try:
+            with self.session() as s:
+                written = s.execute(stmt).rowcount == 1
+                s.commit()
+        except Exception:
+            logger.exception(f"Failed to record inspection result {result} for {run.hash}. It will run again")
+            return False
+        if not written:
+            logger.warning(f"{run.hash} changed during inspection. Discarding {result} result")
         return written
 
-    def test(self, hash=None):
-        stmt = select(Torrent).where(Torrent.snapshot.is_not(None))
-        stmt = stmt.where(Torrent.hash == hash) if hash else stmt.order_by(Torrent.snapshot_at.desc()).limit(1)
-        with self.session() as s:
-            t = s.scalars(stmt).first()
-        if t is None:
-            raise LookupError(f"No stored snapshot for {hash}" if hash else "No torrent has a stored snapshot yet. Let the manager run first")
-        return t.hash, t.name, parse(self.fn(build_info(t.hash, t.meta, t.snapshot, self.save_dir)))
+    def _cleanup(self):
+        runs = list(self._runs.values())
+        for run in runs:
+            run.cause = 'shutdown'
+            run.cancel.set()
+        end = time.monotonic() + self.SHUTDOWN_JOIN
+        try:
+            for run in runs:
+                run.thread.join(max(0.0, end - time.monotonic()))
+        except KeyboardInterrupt:
+            pass
+        stuck = [run.thread.name for run in runs if run.thread.is_alive()]
+        if stuck:
+            logger.warning(f"{len(stuck)} inspector thread(s) did not stop in time and will be dropped: {', '.join(stuck)}")
+
 
 
 class ProcessWorker(Worker):
-    section = 'processing'
-
     def __init__(self, config, session, fn):
         super().__init__(config, session, fn)
         self._held = None

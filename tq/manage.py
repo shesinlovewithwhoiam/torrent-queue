@@ -12,14 +12,12 @@ from .models import (
     ClientState,
     File,
     QueueState,
-    SHOULD_DELETE,
     Torrent,
+    InspectionResult,
     set_queue_state,
+    SHOULD_DELETE,
 )
 from .client import TorrentClient, ClientUpdate
-from .results import Kind
-
-
 
 
 logger = logging.getLogger(__name__)
@@ -119,26 +117,28 @@ class TorrentManager:
 
 
     def _handle_queued(self, session, db_t, t, updates):
-        action, db_t.action = db_t.action, None
         wanted = self._apply_select(db_t, t, updates)
         if db_t.queue_state != QueueState.ACTIVE:
             return
 
+        result = db_t.inspection
 
-        now = datetime.datetime.now()
-
-        if action == Kind.REJECT:
-            self._terminate(db_t, QueueState.INVALID, db_t.reason or "Inspector returned Reject()")
-        elif action == Kind.READY:
-            self._mark_ready(session, db_t, t, updates, wanted)
+        if result == InspectionResult.REJECTED:
+            self._terminate(db_t, QueueState.INVALID, db_t.reason or "Inspector rejected this torrent")
+        elif result == InspectionResult.FAILED:
+            self._terminate(db_t, QueueState.FAILED, db_t.reason or "Inspector failed")
+            updates.pause.append(db_t.hash)
         elif db_t.client_state == ClientState.COMPLETED:
-            if db_t.next_check_at is None or not self._final_check_pending(db_t, t, now):
-                self._mark_ready(session, db_t, t, updates, wanted)
+            if result == InspectionResult.CLEARED or not self.inspect_enabled:
+                if db_t.select_files is None:
+                    self._mark_ready(session, db_t, t, updates, wanted)
+            else:
+                self._take_final_snapshot(db_t, t)
         elif reason := self._check_dead(db_t, t):
             self._terminate(db_t, QueueState.STALLED, reason)
         else:
             self._set_if_slow(db_t, t)
-            self._schedule_inspection(db_t, t, now)
+            self._refresh_snapshot(db_t, t)
 
     @staticmethod
     def _has_metadata(t):
@@ -172,47 +172,39 @@ class TorrentManager:
         logger.info(f"{state}: {reason}: {db_t}")
         set_queue_state(db_t, state)
 
-    def _schedule_inspection(self, db_t, t, now):
-        if not self.inspect_enabled or not self._has_metadata(t):
-            return
-        due = db_t.next_check_at
-        if due is None or due > now:
-            return
-        if db_t.snapshot_at is not None and db_t.snapshot_at >= due:
+
+
+
+    def _refresh_snapshot(self, db_t, t):
+        if not self.inspect_enabled or db_t.inspection is not None or not self._has_metadata(t):
             return
         if db_t.client_state == ClientState.PAUSED and db_t.snapshot_at is not None:
             return
-        self._take_snapshot(db_t, t, now)
+        self._take_snapshot(db_t, t)
 
+    def _take_final_snapshot(self, db_t, t):
+        if (db_t.snapshot or {}).get('is_final'):
+            return
+        self._take_snapshot(db_t, t)
 
-    def _take_snapshot(self, db_t, t, now):
+    def _take_snapshot(self, db_t, t):
         db_t.snapshot = {
             'torrent': {k: v for k, v in dict(t).items() if k != 'files'},
             'files': t['files'],
             'is_final': db_t.client_state == ClientState.COMPLETED,
         }
-        db_t.snapshot_at = now
+        db_t.snapshot_at = datetime.datetime.now()
 
-    def _final_check_pending(self, db_t, t, now):
-        if not self.inspect_enabled:
-            return False
-        if (db_t.snapshot or {}).get('is_final'):
-            has_checked = db_t.action_snapshot_at is not None and db_t.action_snapshot_at >= db_t.snapshot_at
-            return not has_checked
-        db_t.next_check_at = now
-        self._take_snapshot(db_t, t, now)
-        return True
+
+
+
 
     def _mark_ready(self, session, db_t, t, updates, wanted=None):
         files = t['files']
         keep = wanted or {f['index'] for f in files if f['priority'] > 0}
         self._init_files(session, db_t, [f for f in files if f['index'] in keep])
         set_queue_state(db_t, QueueState.READY)
-        db_t.next_check_at = None
         db_t.is_slow, db_t.slow_since, db_t.dead_since = False, None, None
-        if db_t.client_state != ClientState.COMPLETED: # early ready, stop downloading
-            updates.pause.append(db_t.hash)
-
 
 
 
@@ -238,7 +230,6 @@ class TorrentManager:
         if db_t.queue_state == QueueState.PENDING:
             set_queue_state(db_t, QueueState.ACTIVE)
             db_t.time_began = datetime.datetime.now()
-            db_t.next_check_at = db_t.time_began
 
     def _set_name(self, db_t, t):
         if db_t.name != t.name:
@@ -393,8 +384,8 @@ class TorrentManager:
                     t.dead_since = None
 
                     t.reason = None
-                    t.next_check_at = t.snapshot = t.snapshot_at = None
-                    t.action = t.action_snapshot_at = t.select_files = None
+                    t.snapshot = t.snapshot_at = t.inspection = None
+                    t.select_files = None
 
                     t.keep_files = False
   

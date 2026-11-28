@@ -9,9 +9,8 @@ logger = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
-    from .actions import Actions
-    from .workers import Snapshot, ProcessInfo
-    InspectorFn = Callable[["Snapshot"], "Actions"]
+    from .workers import Inspection, ProcessInfo
+    InspectorFn = Callable[["Inspection"], None]
     ProcessorFn = Callable[["ProcessInfo"], None]
 
 

@@ -57,14 +57,9 @@ class Torrent(Base):
     dead_since: Mapped[Optional[datetime.datetime]]
 
     # inspector
-    next_check_at: Mapped[Optional[datetime.datetime]]
     snapshot: Mapped[Optional[dict]] = mapped_column(JSON)
     snapshot_at: Mapped[Optional[datetime.datetime]]
-
-    action: Mapped[Optional[str]]
-    action_snapshot_at: Mapped[Optional[datetime.datetime]] # matches snapshot_at value function ran on
-
-
+    inspection: Mapped[Optional[str]]
     
     select_files: Mapped[Optional[list]] = mapped_column(JSON)
     keep_files: Mapped[bool] = mapped_column(default=False)
@@ -88,7 +83,7 @@ class File(Base):
 
 STATE_CHANGE_VALID = {
     QueueState.PENDING: {QueueState.ACTIVE},
-    QueueState.ACTIVE: {QueueState.READY, QueueState.STALLED, QueueState.INVALID, QueueState.PENDING},
+    QueueState.ACTIVE: {QueueState.READY, QueueState.STALLED, QueueState.INVALID, QueueState.PENDING, QueueState.FAILED},
     QueueState.READY: {QueueState.PROCESSING, QueueState.PENDING},
     QueueState.PROCESSING: {QueueState.DONE, QueueState.FAILED, QueueState.READY},
     QueueState.DONE: set(),
@@ -109,3 +104,9 @@ def set_queue_state(t, new):
     logger.info(f"Queue state of {t}: {old} -> {new}")
     t.queue_state = new
 
+
+
+class InspectionResult(enum.StrEnum):
+    CLEARED = 'CLEARED'
+    REJECTED = 'REJECTED'
+    FAILED = 'FAILED'
