@@ -41,13 +41,20 @@ class TorrentClient:
             client.torrents_create_category(
                 name=self.category,
                 save_path=save_path,
+                enable_download_path=False,
             )
-        elif categories[self.category]['savePath'] != save_path:
-            logger.info(f"Updating category {self.category!r} save path to {save_path!r}")
-            client.torrents_edit_category(
-                category=self.category,
-                save_path=save_path,
-            )
+        else:
+            current = categories[self.category]
+            if current['savePath'] != save_path or current.get('download_path') is not False:
+                logger.info(f"Updating category {self.category!r} with save path {save_path!r}, incomplete folder off")
+                client.torrents_edit_category(
+                    category=self.category,
+                    save_path=save_path,
+                    enable_download_path=False,
+                )
+
+        if client.app_preferences().get('incomplete_files_ext'):
+            logger.warning("qBittorrent is currently adding .!qB to incomplete files, so inspectors can't open them at their path. Turn off 'Append .!qB extension to incomplete files' in download settings.")
 
         self._client = client
 

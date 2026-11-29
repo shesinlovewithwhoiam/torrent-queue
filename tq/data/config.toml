@@ -30,5 +30,4 @@ timeout = 900
 # metadata_timeout = 300
 
 # [inspection]
-# poll = 1.0
 # lease = 600

@@ -1,4 +1,4 @@
-from sqlalchemy import select, insert, func, and_, or_
+from sqlalchemy import select, insert, update, func, and_, or_
 from dataclasses import dataclass, field
 import datetime
 import polars as pl
@@ -117,7 +117,7 @@ class TorrentManager:
 
 
     def _handle_queued(self, session, db_t, t, updates):
-        wanted = self._apply_select(db_t, t, updates)
+        wanted = self._apply_select(session, db_t, t, updates)
         if db_t.queue_state != QueueState.ACTIVE:
             return
 
@@ -130,7 +130,7 @@ class TorrentManager:
             updates.pause.append(db_t.hash)
         elif db_t.client_state == ClientState.COMPLETED:
             if result == InspectionResult.CLEARED or not self.inspect_enabled:
-                if db_t.select_files is None:
+                if self._is_complete(db_t, t):
                     self._mark_ready(session, db_t, t, updates, wanted)
             else:
                 self._take_final_snapshot(db_t, t)
@@ -144,7 +144,7 @@ class TorrentManager:
     def _has_metadata(t):
         return t.total_size > 0 
 
-    def _apply_select(self, db_t, t, updates):
+    def _apply_select(self, session, db_t, t, updates):
         if not db_t.select_files:
             return None
         wanted = set(db_t.select_files)
@@ -164,8 +164,29 @@ class TorrentManager:
         if enable or disable:
             updates.select.append((db_t.hash, enable, disable))
         else:
-            db_t.select_files = None
+            self._clear_select(session, db_t)
+            if db_t.select_files is None and db_t.inspection is None:
+                self._take_snapshot(db_t, t)
         return wanted
+
+    def _clear_select(self, session, db_t):
+        stmt = (
+            update(Torrent)
+            .where(Torrent.hash == db_t.hash, Torrent.select_files == db_t.select_files)
+            .values(select_files=None)
+            .execution_options(synchronize_session=False)
+        )
+        session.execute(stmt)
+        session.refresh(db_t, ['select_files'])
+
+    @staticmethod
+    def _is_complete(db_t, t):
+        return (
+            db_t.client_state == ClientState.COMPLETED
+            and db_t.select_files is None
+            and all(f['progress'] >= 1 for f in t['files'] if f['priority'] > 0)
+        )
+    
 
     def _terminate(self, db_t, state, reason):
         db_t.reason = reason
@@ -191,7 +212,7 @@ class TorrentManager:
         db_t.snapshot = {
             'torrent': {k: v for k, v in dict(t).items() if k != 'files'},
             'files': t['files'],
-            'is_final': db_t.client_state == ClientState.COMPLETED,
+            'is_final': self._is_complete(db_t, t),
         }
         db_t.snapshot_at = datetime.datetime.now()
 

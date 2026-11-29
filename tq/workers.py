@@ -26,6 +26,7 @@ class FileInfo:
     path: Path
     size: int
     progress: float
+    selected: bool
 
 
 @dataclass(frozen=True)
@@ -38,14 +39,26 @@ class Snapshot:
     meta: dict[str, object]
 
 
-def build_info(hash, meta, snapshot, save_dir):
+def build_info(hash, meta, snapshot, save_dir, pending=None):
+    wanted = set(pending or [])
+    files = [
+        FileInfo(
+            index=f['index'],
+            name=f['name'],
+            path=save_dir / f['name'],
+            size=f['size'],
+            progress=f['progress'],
+            selected=f['index'] in wanted if wanted else f['priority'] > 0,
+        )
+        for f in snapshot['files']
+    ]
     torrent = snapshot['torrent']
     return Snapshot(
         hash=hash,
         name=torrent['name'],
         progress=torrent['progress'],
-        is_final=snapshot['is_final'],
-        files=[FileInfo(f['index'], f['name'], save_dir / f['name'], f['size'], f['progress']) for f in snapshot['files']],
+        is_final=snapshot['is_final'] and not wanted,
+        files=files,
         meta=meta or {},
     )
 
@@ -197,7 +210,10 @@ class Inspection:
 
     def _latest(self):
         self._run.check()
-        stmt = select(Torrent.snapshot, Torrent.meta, Torrent.queue_state, Torrent.time_began, Torrent.inspection).where(Torrent.hash == self.hash)
+        stmt = select(
+            Torrent.snapshot, Torrent.select_files, Torrent.meta,
+            Torrent.queue_state, Torrent.time_began, Torrent.inspection,
+        ).where(Torrent.hash == self.hash)
         with self._session() as s:
             row = s.execute(stmt).one_or_none()
         if (row is None or row.queue_state != QueueState.ACTIVE or row.inspection is not None
@@ -207,7 +223,7 @@ class Inspection:
 
     def snapshot(self):
         row = self._latest()
-        return build_info(self.hash, row.meta, row.snapshot, self._save_dir)
+        return build_info(self.hash, row.meta, row.snapshot, self._save_dir, row.select_files)
 
     def while_downloading(self) -> Iterator[Snapshot]:
         last = None
@@ -294,6 +310,8 @@ class InspectWorker(Worker):
                 del self._runs[h]
             elif row is None or row.time_began != run.time_began:
                 self._release(run, 'left')
+            elif row.client_state in (ClientState.DOWNLOADING, ClientState.PAUSED) and run.timed_out_at is None:
+                run.completed_at = None
             elif row.client_state == ClientState.COMPLETED:
                 if run.completed_at is None:
                     run.completed_at = now
