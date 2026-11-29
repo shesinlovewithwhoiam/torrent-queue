@@ -7,7 +7,7 @@ import shutil
 import logging
 import os
 
-
+from .exceptions import Reject
 from .manage import TorrentManager
 from .queue import queue
 
@@ -167,6 +167,9 @@ def test_processor(ctx, module, hash):
         worker = q.process_worker()
         click.secho("Testing processor on this torrent. Its files and queue state are not touched by tq.", fg='yellow')
         worker.test(hash)
+    except Reject as e:
+        click.secho(f"[ERROR] Processor raised tq.Reject, which is only for inspectors: {e}", fg='red')
+        ctx.exit(1)
     except Exception as e:
         click.secho(f"[ERROR] {e}", fg='red')
         ctx.exit(1)

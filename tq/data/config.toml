@@ -30,4 +30,4 @@ timeout = 900
 # metadata_timeout = 300
 
 # [inspection]
-# lease = 600
+# complete_grace = 600

@@ -12,7 +12,7 @@ from typing import Optional
 from sqlalchemy import select, update
 from collections.abc import Iterator
 
-from .exceptions import Cancelled, Reject, Timeout
+from .exceptions import Cancelled, Reject
 from .models import ClientState, File, InspectionResult, QueueState, Torrent
 
 
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class FileInfo:
+class SnapshotFile:
     index: int
     name: str
     path: Path
@@ -34,15 +34,15 @@ class Snapshot:
     hash: str
     name: str
     progress: float
-    is_final: bool
-    files: list[FileInfo]
+    is_complete: bool
+    files: list[SnapshotFile]
     meta: dict[str, object]
 
 
 def build_info(hash, meta, snapshot, save_dir, pending=None):
     wanted = set(pending or [])
     files = [
-        FileInfo(
+        SnapshotFile(
             index=f['index'],
             name=f['name'],
             path=save_dir / f['name'],
@@ -57,7 +57,7 @@ def build_info(hash, meta, snapshot, save_dir, pending=None):
         hash=hash,
         name=torrent['name'],
         progress=torrent['progress'],
-        is_final=snapshot['is_final'] and not wanted,
+        is_complete=snapshot['is_final'] and not wanted,
         files=files,
         meta=meta or {},
     )
@@ -66,8 +66,8 @@ def build_info(hash, meta, snapshot, save_dir, pending=None):
 
 @dataclass(frozen=True)
 class ProcessFile:
-    file_id: int
-    filename: str
+    index: int
+    name: str
     path: Path
     size: int
 
@@ -161,15 +161,11 @@ class Run:
     meta: dict
     cancel: threading.Event = field(default_factory=threading.Event)
     cause: Optional[str] = None
-    timeout_msg: str = ""
     completed_at: Optional[float] = None
-    timed_out_at: Optional[float] = None
     thread: Optional[threading.Thread] = None
 
     def check(self):
         if self.cancel.is_set():
-            if self.cause == 'deadline':
-                raise Timeout(self.timeout_msg)
             raise Cancelled(self.cause)
 
 
@@ -229,7 +225,7 @@ class Inspection:
         last = None
         while True:
             snap = self.snapshot()
-            if snap.is_final:
+            if snap.is_complete:
                 return
             progress = {f.index: f.progress for f in snap.files}
             if progress != last:
@@ -239,7 +235,7 @@ class Inspection:
                 self.sleep(self.POLL)
 
     def wait_complete(self) -> Snapshot:
-        while not (snap := self.snapshot()).is_final:
+        while not (snap := self.snapshot()).is_complete:
             self.sleep(self.POLL)
         return snap
 
@@ -280,7 +276,6 @@ class InspectWorker(Worker):
         super().__init__(config, session, fn)
         cfg = config.get('inspection', {})
         self.complete_grace = cfg.get('complete_grace', 600)
-        self.kill_after = cfg.get('kill_after', 60)
         self._runs = {}
         self._abandoned = []
         self._warned = []
@@ -310,16 +305,13 @@ class InspectWorker(Worker):
                 del self._runs[h]
             elif row is None or row.time_began != run.time_began:
                 self._release(run, 'left')
-            elif row.client_state in (ClientState.DOWNLOADING, ClientState.PAUSED) and run.timed_out_at is None:
+            elif row.client_state in (ClientState.DOWNLOADING, ClientState.PAUSED):
                 run.completed_at = None
             elif row.client_state == ClientState.COMPLETED:
                 if run.completed_at is None:
                     run.completed_at = now
-                elif run.timed_out_at is None: 
-                    if now - run.completed_at >= self.complete_grace:
-                        self._time_out(run, now)
-                elif now - run.timed_out_at >= self.kill_after:
-                    self._give_up(run)
+                elif now - run.completed_at >= self.complete_grace:
+                    self._time_out(run)
                     eligible.pop(h, None)
 
         for h, row in eligible.items():
@@ -333,18 +325,12 @@ class InspectWorker(Worker):
         logger.info(f"Inspecting {row.name} ({row.hash})")
         run.thread.start()
 
-    def _time_out(self, run, now):
-        run.timed_out_at = now
-        run.timeout_msg = f"Inspection did not finish within {self.complete_grace:g}s of the download completing"
-        run.cause = 'deadline'
-        run.cancel.set()
-        logger.warning(f"{run.timeout_msg}. Telling the inspector to stop: {run.name} ({run.hash})")
 
-    def _give_up(self, run):
-        reason = f"{run.timeout_msg}, and it did not stop within {self.kill_after:g}s of being told to"
+    def _time_out(self, run):
+        reason = f"Inspection did not finish within {self.complete_grace:g}s of the download completing"
         if self._finish(run, InspectionResult.FAILED, reason=reason):
             logger.warning(f"{reason}: {run.name} ({run.hash})")
-        self._release(run, 'gave_up')
+        self._release(run, 'timed out')
 
     def _release(self, run, cause):
         self._runs.pop(run.hash, None)
@@ -367,11 +353,8 @@ class InspectWorker(Worker):
                 raise TypeError(f"Inspector returned {result!r}. Return nothing to clear the torrent, or raise tq.Reject(reason) to reject it.")
         except Cancelled:
             logger.info(f"Inspection cancelled ({run.cause}): {run.name} ({run.hash})")
-        except Timeout as e:
-            if self._finish(run, InspectionResult.FAILED, reason=str(e)):
-                logger.warning(f"{e}: {run.name} ({run.hash})")
         except Reject as e:
-            if self._finish(run, InspectionResult.REJECTED, reason=e.reason, keep_files=not e.delete):
+            if self._finish(run, InspectionResult.REJECTED, reason=e.reason, keep_files=e.keep_files):
                 logger.info(f"Rejected: {e.reason}: {run.name} ({run.hash})")
         except BaseException as e:
             logger.exception(f"Inspector failed on {run.name} ({run.hash})")
@@ -464,7 +447,7 @@ class ProcessWorker(Worker):
     def _process(self, info):
         try:
             self.fn(info)
-        except Exception as e:
+        except (Exception, Reject) as e:
             logger.exception(f"Processing failed: {info.name} ({info.hash})")
             reason = f"{type(e).__name__}: {e}".splitlines()[0]
             self._finish(info.hash, QueueState.FAILED, reason, traceback.format_exc())

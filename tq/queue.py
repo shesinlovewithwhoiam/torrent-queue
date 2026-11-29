@@ -1,4 +1,5 @@
 import logging
+import inspect
 from collections.abc import Mapping, Callable
 from typing import TYPE_CHECKING
 
@@ -70,13 +71,20 @@ class Queue:
 queue = Queue()
 
 
+def _require_plain(fn, decorator):
+    if inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
+        raise TypeError(f"{decorator} needs a plain function, but {fn.__name__!r} is async or uses yield")
+
 
 def configure(source):
     queue.use_config(source)
 
+
+
 def inspector(fn: "InspectorFn" = None) -> "InspectorFn":
     if not callable(fn):
         raise TypeError("Use @tq.inspector without parentheses")
+    _require_plain(fn, "@tq.inspector")
     if queue.inspector_fn is not None and queue.inspector_fn is not fn:
         logger.warning(f"Replacing inspector {queue.inspector_fn.__name__!r} with {fn.__name__!r}")
     queue.inspector_fn = fn
@@ -85,6 +93,7 @@ def inspector(fn: "InspectorFn" = None) -> "InspectorFn":
 def processor(fn: "ProcessorFn" = None) -> "ProcessorFn":
     if not callable(fn):
         raise TypeError("Use @tq.processor without parentheses")
+    _require_plain(fn, "@tq.processor")
     if queue.processor_fn is not None and queue.processor_fn is not fn:
         logger.warning(f"Replacing processor {queue.processor_fn.__name__!r} with {fn.__name__!r}")
     queue.processor_fn = fn
