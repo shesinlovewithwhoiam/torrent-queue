@@ -69,7 +69,7 @@ def prepare_worker(ctx, module, name):
 
 
 @cli.command()
-@click.argument('module')
+@click.argument('module', envvar='TQ_MODULE')
 @click.pass_context
 def inspector(ctx, module):
     q = prepare_worker(ctx, module, 'inspector')
@@ -84,7 +84,7 @@ def inspector(ctx, module):
 
 
 @cli.command()
-@click.argument('module')
+@click.argument('module', envvar='TQ_MODULE')
 @click.pass_context
 def processor(ctx, module):
     q = prepare_worker(ctx, module, 'processor')
@@ -98,7 +98,7 @@ def processor(ctx, module):
 
 
 @cli.command()
-@click.argument('module')
+@click.argument('module', envvar='TQ_MODULE')
 @click.option('-d', '--data', type=str, help="Path to CSV data file to rebuild database from. Must contain 'magnet' column")
 @click.pass_context
 def manager(ctx, module, data):
@@ -158,7 +158,7 @@ def test_group():
 
 
 @test_group.command('processor')
-@click.argument('module')
+@click.argument('module', envvar='TQ_MODULE')
 @click.option('-t', '--torrent', 'hash', required=True, help='Torrent hash.')
 @click.pass_context
 def test_processor(ctx, module, hash):

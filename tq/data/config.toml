@@ -30,4 +30,4 @@ timeout = 900
 # metadata_timeout = 300
 
 # [inspection]
-# complete_grace = 600
+# timeout_after_complete = 600

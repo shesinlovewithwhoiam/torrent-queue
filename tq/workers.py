@@ -89,7 +89,7 @@ def build_process_info(torrent, files, save_dir):
 
 
 class Worker:
-    POLL = 0.5
+    POLL_INTERVAL = 5
 
     def __init__(self, config, session, fn):
         self.session = session
@@ -116,7 +116,7 @@ class Worker:
             self._start()
             while not self._stop.is_set():
                 if not self.run_once():
-                    self._stop.wait(self.POLL)
+                    self._stop.wait(self.POLL_INTERVAL)
         except KeyboardInterrupt:
             logger.warning("Stopping now. Interrupted work will run again")
         finally:
@@ -195,7 +195,7 @@ def _file_indices(files):
 
 
 class Inspection:
-    POLL = 0.5
+    POLL_INTERVAL = 0.5
 
     def __init__(self, run, session, save_dir):
         self._run = run
@@ -217,7 +217,7 @@ class Inspection:
             raise Cancelled("torrent changed")
         return row
 
-    def snapshot(self):
+    def snapshot(self) -> Snapshot:
         row = self._latest()
         return build_info(self.hash, row.meta, row.snapshot, self._save_dir, row.select_files)
 
@@ -232,15 +232,13 @@ class Inspection:
                 last = progress
                 yield snap
             else:
-                self.sleep(self.POLL)
+                self.sleep(self.POLL_INTERVAL)
 
     def wait_complete(self) -> Snapshot:
         while not (snap := self.snapshot()).is_complete:
-            self.sleep(self.POLL)
+            self.sleep(self.POLL_INTERVAL)
         return snap
 
-    def raise_if_cancelled(self) -> None:
-        self._run.check()
 
     def sleep(self, seconds):
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds < math.inf:
@@ -270,12 +268,12 @@ class Inspection:
 
 
 class InspectWorker(Worker):
-    SHUTDOWN_JOIN = 60
+    SHUTDOWN_JOIN = 25
 
     def __init__(self, config, session, fn):
         super().__init__(config, session, fn)
         cfg = config.get('inspection', {})
-        self.complete_grace = cfg.get('complete_grace', 600)
+        self.timeout_after_complete = cfg.get('timeout_after_complete', 600)
         self._runs = {}
         self._abandoned = []
         self._warned = []
@@ -310,7 +308,7 @@ class InspectWorker(Worker):
             elif row.client_state == ClientState.COMPLETED:
                 if run.completed_at is None:
                     run.completed_at = now
-                elif now - run.completed_at >= self.complete_grace:
+                elif now - run.completed_at >= self.timeout_after_complete:
                     self._time_out(run)
                     eligible.pop(h, None)
 
@@ -327,7 +325,7 @@ class InspectWorker(Worker):
 
 
     def _time_out(self, run):
-        reason = f"Inspection did not finish within {self.complete_grace:g}s of the download completing"
+        reason = f"Inspection did not finish within {self.timeout_after_complete:g}s of the download completing"
         if self._finish(run, InspectionResult.FAILED, reason=reason):
             logger.warning(f"{reason}: {run.name} ({run.hash})")
         self._release(run, 'timed out')
