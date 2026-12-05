@@ -9,7 +9,7 @@ import os
 
 from .exceptions import Reject
 from .manage import TorrentManager
-from .queue import queue
+from .queue import find_queue
 
 
 def setup_logging(name, dir_path, mode):
@@ -29,25 +29,31 @@ def get_queue(ctx, module):
         sys.path.insert(0, cwd)
 
     try:
-        importlib.import_module(module)
+        mod = importlib.import_module(module)
     except ModuleNotFoundError as e:
         click.secho(f"[ERROR] Failed to import module '{module}': {e}", fg='red')
         ctx.exit(1)
 
+    try:
+        q = find_queue(mod)
+    except RuntimeError as e:
+        click.secho(f"[ERROR] {e}", fg='red')
+        ctx.exit(1)
+
     if ctx.obj['config'] is not None:
-        queue.use_config(ctx.obj['config'])
+        q.use_config(ctx.obj['config'])
 
     try:
-        queue.config
+        q.config
     except (RuntimeError, FileNotFoundError) as e:
         click.secho(f"[ERROR] {e}", fg='red')
         ctx.exit(1)
 
-    return queue
+    return q
 
 
 @click.group()
-@click.option('--config', default=None, type=click.Path(path_type=Path), help='Path to TOML config file. Overrides tq.configure() in your module.')
+@click.option('--config', default=None, type=click.Path(path_type=Path), help='Path to TOML config file. Overrides the config passed to tq.Queue(...) in your module.')
 @click.pass_context
 def cli(ctx, config):
     ctx.ensure_object(dict)

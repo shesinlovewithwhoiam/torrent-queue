@@ -27,7 +27,7 @@ class Queue:
     def config(self):
         if self._config is None:
             if self._source is None:
-                raise RuntimeError("Config not set. Call tq.configure(...) in your module or pass --config")
+                raise RuntimeError("Config not set. Pass it to tq.Queue(...) or use --config")
             self._config = dict(self._source) if isinstance(self._source, Mapping) else load_toml(self._source)
         return self._config
 
@@ -54,50 +54,53 @@ class Queue:
         return self._database
 
 
+    def inspector(self, fn: "InspectorFn" = None) -> "InspectorFn":
+        if not callable(fn):
+            raise TypeError("Use @q.inspector on your tq.Queue instance, without parentheses")
+        _require_plain(fn, "@q.inspector")
+        if self.inspector_fn is not None and self.inspector_fn is not fn:
+            logger.warning(f"Replacing inspector {self.inspector_fn.__name__!r} with {fn.__name__!r}")
+        self.inspector_fn = fn
+        return fn
+
+    def processor(self, fn: "ProcessorFn" = None) -> "ProcessorFn":
+        if not callable(fn):
+            raise TypeError("Use @q.processor on your tq.Queue instance, without parentheses")
+        _require_plain(fn, "@q.processor")
+        if self.processor_fn is not None and self.processor_fn is not fn:
+            logger.warning(f"Replacing processor {self.processor_fn.__name__!r} with {fn.__name__!r}")
+        self.processor_fn = fn
+        return fn
+
     def inspect_worker(self):
         from .workers import InspectWorker
         if self.inspector_fn is None:
-            raise RuntimeError("Inspect worker ran but no inspector registered. Decorate a function with @tq.inspector")
+            raise RuntimeError("Inspect worker ran but no inspector registered. Decorate a function with @q.inspector on your tq.Queue")
         return InspectWorker(self.config, self.sessionmaker, self.inspector_fn)
 
     def process_worker(self):
         from .workers import ProcessWorker
         if self.processor_fn is None:
-            raise RuntimeError("Process worker ran but no processor registered. Decorate a function with @tq.processor")
+            raise RuntimeError("Process worker ran but no processor registered. Decorate a function with @q.processor on your tq.Queue")
         return ProcessWorker(self.config, self.sessionmaker, self.processor_fn)
 
 
-# Global queue instance
-queue = Queue()
+def find_queue(module):
+    found = {}
+    for name, value in vars(module).items():
+        if isinstance(value, Queue):
+            found.setdefault(id(value), (name, value))
+    if not found:
+        raise RuntimeError(f"No tq.Queue found in module '{module.__name__}'. Create one with q = tq.Queue(config) and decorate it with @q.inspector or @q.processor.")
+    if len(found) > 1:
+        names = ', '.join(sorted(name for name, _ in found.values()))
+        raise RuntimeError(f"Found more than one tq.Queue in module '{module.__name__}' ({names}). Define only one.")
+    return next(iter(found.values()))[1]
 
 
 def _require_plain(fn, decorator):
     if inspect.iscoroutinefunction(fn) or inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
         raise TypeError(f"{decorator} needs a plain function, but {fn.__name__!r} is async or uses yield")
-
-
-def configure(source):
-    queue.use_config(source)
-
-
-
-def inspector(fn: "InspectorFn" = None) -> "InspectorFn":
-    if not callable(fn):
-        raise TypeError("Use @tq.inspector without parentheses")
-    _require_plain(fn, "@tq.inspector")
-    if queue.inspector_fn is not None and queue.inspector_fn is not fn:
-        logger.warning(f"Replacing inspector {queue.inspector_fn.__name__!r} with {fn.__name__!r}")
-    queue.inspector_fn = fn
-    return fn
-
-def processor(fn: "ProcessorFn" = None) -> "ProcessorFn":
-    if not callable(fn):
-        raise TypeError("Use @tq.processor without parentheses")
-    _require_plain(fn, "@tq.processor")
-    if queue.processor_fn is not None and queue.processor_fn is not fn:
-        logger.warning(f"Replacing processor {queue.processor_fn.__name__!r} with {fn.__name__!r}")
-    queue.processor_fn = fn
-    return fn
 
 
 def make_sessionmaker(db_path):
