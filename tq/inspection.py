@@ -14,20 +14,6 @@ def _encode(state):
     return json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def restore_state(initial_state, checkpoint):
-    source = initial_state if checkpoint is None else checkpoint
-    state = {} if source is None else deepcopy(source)
-    return state, _encode(state)
-
-
-def prepare_checkpoint(state, baseline):
-    _validate_json_dict(state, field="state")
-    encoded = _encode(state)
-    if encoded == baseline:
-        return encoded, None
-    return encoded, deepcopy(state)
-
-
 class Inspection:
     def __init__(self, torrent, backend, *, initial_state=None, checkpoint=None):
         backend.check_active()
@@ -36,8 +22,11 @@ class Inspection:
         self._thread = current_thread()
         self._backend = backend
         self._torrent = torrent
-        self._state, self._baseline = restore_state(initial_state, checkpoint)
-        self._has_checkpoint = checkpoint is not None
+
+        source = initial_state if checkpoint is None else checkpoint
+        self._state = {} if source is None else deepcopy(source)
+        self._saved_json = None if checkpoint is None else _encode(checkpoint)
+
         self._files = tuple(
             File(index, relative, size)
             for index, relative, size in sorted(status.all_files)
@@ -72,12 +61,11 @@ class Inspection:
     def save_state(self):
         self._check_thread()
         self.check_cancelled()
-        saved = self._baseline if self._has_checkpoint else None
-        encoded, data = prepare_checkpoint(self._state, saved)
-        if data is not None:
-            self._backend.save(data)
-            self._baseline = encoded
-            self._has_checkpoint = True
+        _validate_json_dict(self._state, field="state")
+        encoded = _encode(self._state)
+        if encoded != self._saved_json:
+            self._backend.save(deepcopy(self._state))
+            self._saved_json = encoded
 
     def check_cancelled(self):
         self._backend.check_active()

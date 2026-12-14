@@ -57,6 +57,7 @@ class Torrent(Base):
     dead_since: Mapped[Optional[datetime.datetime]]
 
     # inspector
+    saved_state: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
     snapshot: Mapped[Optional[dict]] = mapped_column(JSON)
     snapshot_at: Mapped[Optional[datetime.datetime]]
     inspection: Mapped[Optional[str]]
