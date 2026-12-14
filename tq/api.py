@@ -178,14 +178,14 @@ class Done:
         _validate_cleanup(self.cleanup)
 
 
-def validate_decision(result, catalog):
+def validate_decision(result, all_files):
     if isinstance(result, Accept):
-        if catalog is None:
-            raise TypeError("A catalog is required to validate accepted files")
-        by_index = {file.index: file for file in catalog}
+        if all_files is None:
+            raise TypeError("all_files is required to validate accepted files")
+        by_index = {file.index: file for file in all_files}
         for file in result.files:
             if by_index.get(file.index) is not file:
-                raise ValueError(f"File {file.index} does not belong to this catalog")
+                raise ValueError(f"File {file.index} does not belong to the supplied files")
         _validate_json_dict(result.data)
     elif not isinstance(result, Reject):
         raise TypeError("Inspector must return Accept or Reject")

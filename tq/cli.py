@@ -7,8 +7,7 @@ import click
 
 @click.group()
 def cli():
-    """Manage torrent queues."""
-
+    pass
 
 @cli.command()
 @click.argument('to', type=click.Path(path_type=Path))

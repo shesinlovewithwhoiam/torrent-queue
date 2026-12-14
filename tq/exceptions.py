@@ -4,7 +4,3 @@ class Cancelled(BaseException):
 
 class SelectionError(RuntimeError):
     pass
-
-
-class WaitTimeout(TimeoutError):
-    pass
