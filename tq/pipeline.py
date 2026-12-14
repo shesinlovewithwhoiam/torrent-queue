@@ -3,10 +3,11 @@ import inspect
 import keyword
 import os
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 
-from .api import Decision, Download, Outcome, _copy_json_dict, _optional_json_dict, _validate_cleanup
+from .api import Decision, Download, Outcome, _optional_json_dict, _validate_cleanup
 
 
 def _validate_callback(fn: Callable | None, name: str) -> None:
@@ -59,7 +60,7 @@ class Pipeline:
 
     @property
     def initial_state(self) -> dict[str, object]:
-        return _copy_json_dict(self._initial_state, field="initial_state")
+        return deepcopy(self._initial_state)
 
 
 def resolve_pipeline(target: str | None = None) -> tuple[Pipeline, str]:
@@ -93,14 +94,3 @@ def resolve_pipeline(target: str | None = None) -> tuple[Pipeline, str]:
     if not isinstance(pipeline, Pipeline):
         raise TypeError(f"{target} must be a Pipeline instance, got {type(pipeline).__name__}")
     return pipeline, target
-
-
-@dataclass(frozen=True)
-class PipelineIdentity:
-    target: str
-    has_inspector: bool
-    has_processor: bool
-
-    @classmethod
-    def from_pipeline(cls, pipeline: Pipeline, target: str) -> "PipelineIdentity":
-        return cls(target, pipeline.inspect is not None, pipeline.process is not None)

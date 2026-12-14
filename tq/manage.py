@@ -41,7 +41,8 @@ class TorrentManager:
 
         if 'magnet' not in df.columns:
             raise ValueError("Data must contain a 'magnet' column")
-        assert 'queue_position' not in df.columns
+        if 'queue_position' in df.columns:
+            raise ValueError("The 'queue_position' column is reserved for queue ordering")
 
         hashes = []
         for row, magnet in enumerate(df['magnet'], start=1):
