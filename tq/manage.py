@@ -98,7 +98,7 @@ class TorrentManager:
             if self.inspect_enabled and result is None:
                 self._take_snapshot(db_t, t, complete)
             elif complete and (result == InspectionResult.CLEARED or not self.inspect_enabled):
-                self._mark_ready(session, db_t, t, updates, db_t.select_files)
+                self._mark_ready(session, db_t, t, updates)
 
     @staticmethod
     def _has_metadata(t):
@@ -152,10 +152,20 @@ class TorrentManager:
             db_t.update_num += 1
 
 
-    def _mark_ready(self, session, db_t, t, updates, wanted=None):
-        files = t['files']
-        keep = wanted or {f['index'] for f in files if f['priority'] > 0}
-        self._init_files(session, db_t, [f for f in files if f['index'] in keep])
+    def _mark_ready(self, session, db_t, t, updates):
+        enabled = [f for f in t['files'] if f['priority'] > 0]
+        if db_t.inspection == InspectionResult.CLEARED:
+            approved = sorted((f.file_id, f.filename, f.size) for f in db_t.files)
+            actual = sorted((f['index'], f['name'], f['size']) for f in enabled)
+            if actual != approved or [i for i, _, _ in approved] != db_t.select_files:
+                self._terminate(db_t, QueueState.FAILED, "Completed files differ from approved files")
+                updates.pause.append(db_t.hash)
+                return
+        else:
+            db_t.select_files = sorted(f['index'] for f in enabled)
+            db_t.process_data = {}
+            self._init_files(session, db_t, enabled)
+
         set_queue_state(db_t, QueueState.READY)
         db_t.is_slow, db_t.slow_since, db_t.dead_since = False, None, None
 
@@ -339,6 +349,7 @@ class TorrentManager:
                     t.reason = None
                     t.snapshot = t.inspection = None
                     t.select_files = None
+                    t.process_data = None
 
                     t.keep_files = False
   

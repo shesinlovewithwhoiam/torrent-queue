@@ -59,6 +59,7 @@ class Torrent(Base):
 
     # inspector
     saved_state: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
+    process_data: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
     snapshot: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
     selection_version: Mapped[int] = mapped_column(default=0)
     update_num: Mapped[int] = mapped_column(default=0)

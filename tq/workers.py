@@ -9,35 +9,11 @@ from uuid import uuid4
 
 from sqlalchemy import case, select, update
 
-from .api import Torrent as TorrentInfo
+from .api import Accept, Download, File, LocalFile, Torrent as TorrentInfo, validate_decision
 from .exceptions import Cancelled, SelectionError
 from .inspection import Inspection
-from .models import File, QueueState, Torrent
+from .models import File as StoredFile, InspectionResult, QueueState, Torrent
 from .utils import local_path
-
-
-@dataclass(frozen=True)
-class ProcessFile:
-    index: int
-    name: str
-    path: Path
-    size: int
-
-
-@dataclass(frozen=True)
-class ProcessInfo:
-    hash: str
-    name: Optional[str]
-    meta: Optional[dict]
-    magnet: str
-    files: list[ProcessFile] = field(default_factory=list)
-
-def build_process_info(torrent, files, save_dir):
-    return ProcessInfo(
-        hash=torrent.hash, name=torrent.name, meta=torrent.meta, magnet=torrent.magnet,
-        files=[ProcessFile(f.file_id, f.filename, save_dir / f.filename, f.size) for f in files],
-    )
-
 
 
 class Worker:
@@ -95,12 +71,16 @@ def _inspection_owner(run):
     )
 
 
-def _update_inspection(session, run, **changes):
+def _update_inspection(session, run, *, approved_files=(), **changes):
     stmt = update(Torrent).where(*_inspection_owner(run)).values(**changes)
     with session.begin() as s:
         version = s.scalar(stmt.returning(Torrent.selection_version))
         if version is None:
             raise Cancelled("Inspection no longer owns this torrent")
+        s.add_all(
+            StoredFile(hash=run.hash, file_id=f.index, filename=str(f.relative), size=f.size)
+            for f in approved_files
+        )
         return version
 
 
@@ -195,6 +175,23 @@ class InspectWorker(Worker):
                 Torrent.snapshot.is_not(None),
             )
 
+    def _accept(self, job, decision):
+        if not isinstance(decision, Accept):
+            raise TypeError("Expected Accept")
+        validate_decision(decision, job.files)
+        run = job._backend.run
+        run.check()
+        _update_inspection(
+            self.session, run,
+            approved_files=decision.files,
+            inspection=InspectionResult.CLEARED,
+            process_data=decision.data,
+            select_files=[f.index for f in decision.files],
+            selection_version=Torrent.selection_version + 1,
+            snapshot=None,
+            owner_id=None,
+        )
+
     def _release(self, run):
         _update_inspection(self.session, run, owner_id=None)
 
@@ -202,12 +199,32 @@ class InspectWorker(Worker):
 class ProcessWorker(Worker):
     def _next(self):
         with self.session.begin() as s:
-            run = self._claim_next(
+            return self._claim_next(
                 s,
                 Torrent.queue_state == QueueState.READY,
                 queue_state=QueueState.PROCESSING,
             )
-            if run is None:
-                return None
-            files = s.scalars(select(File).where(File.hash == run.hash).order_by(File.file_id)).all()
-            return run, build_process_info(run, files, self.save_dir)
+
+    def _make_download(self, run):
+        run.check()
+        with self.session() as s:
+            torrent = s.scalar(select(Torrent).where(
+                Torrent.hash == run.hash,
+                Torrent.queue_state == QueueState.PROCESSING,
+                Torrent.owner_id == run.owner_id,
+            ))
+            if torrent is None:
+                raise Cancelled("Processor no longer owns this torrent")
+            rows = sorted(torrent.files, key=lambda f: f.file_id)
+            if not rows or [f.file_id for f in rows] != torrent.select_files:
+                raise ValueError("Stored files differ from approved files")
+            files = [File(f.file_id, f.filename, f.size) for f in rows]
+            data = torrent.process_data
+            if data is None:
+                raise ValueError("Missing processor data")
+
+        root = self.save_dir.resolve()
+        local = tuple(LocalFile(f, local_path(root, f, required=True)) for f in files)
+        run.check()
+        info = TorrentInfo(run.hash, run.name, run.magnet, run.meta)
+        return Download(info, local, data)
