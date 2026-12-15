@@ -1,60 +1,19 @@
-import math
 import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
 from typing import Optional
 from uuid import uuid4
-from sqlalchemy import select, update
-from collections.abc import Iterator
 
-from .exceptions import Cancelled
+from sqlalchemy import case, select, update
+
+from .api import Torrent as TorrentInfo
+from .exceptions import Cancelled, SelectionError
+from .inspection import Inspection
 from .models import File, QueueState, Torrent
-
-
-@dataclass(frozen=True)
-class SnapshotFile:
-    index: int
-    name: str
-    path: Path
-    size: int
-    progress: float
-    selected: bool
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    hash: str
-    name: str
-    progress: float
-    is_complete: bool
-    files: list[SnapshotFile]
-    meta: dict[str, object]
-
-
-def build_info(hash, meta, snapshot, save_dir, pending=None):
-    wanted = set(pending or [])
-    files = [
-        SnapshotFile(
-            index=f['index'],
-            name=f['name'],
-            path=save_dir / f['name'],
-            size=f['size'],
-            progress=f['progress'],
-            selected=f['index'] in wanted if wanted else f['priority'] > 0,
-        )
-        for f in snapshot['files']
-    ]
-    torrent = snapshot['torrent']
-    return Snapshot(
-        hash=hash,
-        name=torrent['name'],
-        progress=torrent['progress'],
-        is_complete=snapshot['is_final'] and not wanted,
-        files=files,
-        meta=meta or {},
-    )
-
+from .utils import local_path
 
 
 @dataclass(frozen=True)
@@ -139,91 +98,94 @@ def _inspection_owner(run):
 def _update_inspection(session, run, **changes):
     stmt = update(Torrent).where(*_inspection_owner(run)).values(**changes)
     with session.begin() as s:
-        if s.execute(stmt).rowcount != 1:
+        version = s.scalar(stmt.returning(Torrent.selection_version))
+        if version is None:
             raise Cancelled("Inspection no longer owns this torrent")
+        return version
 
 
-def _file_indices(files):
-    try:
-        raw = list(files)
-    except TypeError:
-        raise TypeError(f"t.select needs an iterable of file indices, got {files!r}") from None
-    indices = []
-    for f in raw:
-        i = getattr(f, 'index', f)
-        if isinstance(i, bool) or not isinstance(i, int) or i < 0:
-            raise TypeError(f"t.select got an invalid file index: {f!r}")
-        indices.append(i)
-    if not indices:
-        raise TypeError("t.select needs at least one file.")
-    return sorted(set(indices))
-
-
-class Inspection:
+class _QueueBackend:
     POLL_INTERVAL = 0.5
+    CONFIRMATION_TIMEOUT = 30
 
     def __init__(self, run, session, save_dir):
-        self._run = run
-        self._session = session
-        self._save_dir = save_dir
-        self.hash = run.hash
-        self.meta = run.meta
+        self.run = run
+        self.session = session
+        self.save_dir = save_dir.resolve()
 
-    def _latest(self):
-        self._run.check()
-        stmt = select(
-            Torrent.snapshot, Torrent.select_files, Torrent.meta,
-        ).where(*_inspection_owner(self._run))
-        with self._session() as s:
-            row = s.execute(stmt).one_or_none()
-        if row is None or row.snapshot is None:
-            raise Cancelled("torrent changed")
+    def _read(self, *columns):
+        self.run.check()
+        with self.session() as s:
+            row = s.execute(select(*columns).where(*_inspection_owner(self.run))).one_or_none()
+        if row is None:
+            raise Cancelled("Inspection no longer owns this torrent")
         return row
 
-    def snapshot(self) -> Snapshot:
-        row = self._latest()
-        return build_info(self.hash, row.meta, row.snapshot, self._save_dir, row.select_files)
+    def check_active(self):
+        self._read(Torrent.hash)
 
-    def while_downloading(self) -> Iterator[Snapshot]:
-        last = None
-        while True:
-            snap = self.snapshot()
-            if snap.is_complete:
-                return
-            progress = {f.index: f.progress for f in snap.files}
-            if progress != last:
-                last = progress
-                yield snap
-            else:
-                self.sleep(self.POLL_INTERVAL)
+    def save(self, data):
+        self.run.check()
+        _update_inspection(self.session, self.run, saved_state=data)
 
-    def wait_complete(self) -> Snapshot:
-        while not (snap := self.snapshot()).is_complete:
-            self.sleep(self.POLL_INTERVAL)
-        return snap
+    def request(self, ids):
+        self.run.check()
+        version = _update_inspection(
+            self.session, self.run,
+            select_files=list(ids),
+            selection_version=Torrent.selection_version + 1,
+            snapshot=None,
+        )
+        return version, monotonic() + self.CONFIRMATION_TIMEOUT
 
+    def _status(self, after_update_num=-1):
+        changed = Torrent.update_num > after_update_num
+        snapshot = case((changed, Torrent.snapshot)).label('snapshot')
+        row = self._read(Torrent.selection_version, Torrent.update_num, snapshot)
+        if row.snapshot is None:
+            return None
 
-    def sleep(self, seconds):
-        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds < math.inf:
-            raise TypeError(f"t.sleep needs a positive number of seconds, got {seconds!r}")
-        self._run.check()
-        self._run.cancel.wait(seconds)
-        self._run.check()
+        files = row.snapshot['files']
+        return SimpleNamespace(
+            hash=self.run.hash,
+            attempt_id=self.run.owner_id,
+            selection_version=row.selection_version,
+            update_num=row.update_num,
+            enabled_ids=frozenset(f['index'] for f in files if f['priority'] > 0),
+            all_files=tuple((f['index'], f['name'], f['size']) for f in files),
+            file_progress={f['index']: f['progress'] for f in files},
+            client_complete=row.snapshot['is_final'],
+        )
 
-    def select(self, files):
-        row = self._latest()
+    def current(self):
+        status = self._status()
+        if status is None:
+            raise SelectionError("No confirmed selection")
+        return status
 
-        indices = _file_indices(files)
-        have = {f['index'] for f in row.snapshot['files']}
-        missing = [i for i in indices if i not in have]
-        if missing:
-            span = f"indices {min(have)} to {max(have)}" if have else "no files"
-            raise ValueError(f"t.select got file indices that are not in this torrent: {missing}. It has {len(have)} files ({span})")
+    def wait_change(self, after_update_num, deadline):
+        while deadline is None or monotonic() < deadline:
+            status = self._status(after_update_num)
+            if status is not None:
+                return status
+            self.sleep_until(deadline)
 
-        _update_inspection(self._session, self._run, select_files=indices)
+    def sleep_until(self, deadline):
+        delay = self.POLL_INTERVAL
+        if deadline is not None:
+            delay = min(delay, max(0, deadline - monotonic()))
+        self.run.cancel.wait(delay)
+
+    def local_path(self, file, *, required):
+        return local_path(self.save_dir, file, required=required)
 
 
 class InspectWorker(Worker):
+    def _make_inspection(self, run, initial_state=None):
+        torrent = TorrentInfo(run.hash, run.name, run.magnet, run.meta)
+        backend = _QueueBackend(run, self.session, self.save_dir)
+        return Inspection(torrent, backend, initial_state=initial_state, checkpoint=run.saved_state)
+
     def _next(self):
         with self.session.begin() as s:
             return self._claim_next(

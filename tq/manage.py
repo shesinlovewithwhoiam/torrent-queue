@@ -1,4 +1,4 @@
-from sqlalchemy import select, insert, update, func, and_, or_
+from sqlalchemy import select, insert, func, and_, or_
 import datetime
 import logging
 import time
@@ -36,11 +36,14 @@ class TorrentManager:
             time.sleep(self.client.refresh_interval())
 
     def _tick(self):
+        with self.session() as session:
+            stmt = select(Torrent.hash, Torrent.selection_version).where(Torrent.queue_state == QueueState.ACTIVE)
+            versions = dict(session.execute(stmt).all())
         info = self.client.torrents_info()
-        updates = self._update_state(info)
+        updates = self._update_state(info, versions)
         self.client.apply(updates)
 
-    def _update_state(self, info):
+    def _update_state(self, info, versions):
         updates = ClientUpdate()
         with self.session() as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
@@ -51,6 +54,8 @@ class TorrentManager:
                 if db_t is None:
                     continue
 
+                if db_t.queue_state == QueueState.ACTIVE and versions.get(t.hash) != db_t.selection_version:
+                    continue
                 self._set_name(db_t, t)
                 self._update_client_state(db_t, t)
 
@@ -74,10 +79,6 @@ class TorrentManager:
 
 
     def _handle_queued(self, session, db_t, t, updates):
-        wanted = self._apply_select(session, db_t, t, updates)
-        if db_t.queue_state != QueueState.ACTIVE:
-            return
-
         result = db_t.inspection
 
         if result == InspectionResult.REJECTED:
@@ -85,63 +86,50 @@ class TorrentManager:
         elif result == InspectionResult.FAILED:
             self._terminate(db_t, QueueState.FAILED, db_t.reason or "Inspector failed")
             updates.pause.append(db_t.hash)
-        elif db_t.client_state == ClientState.COMPLETED:
-            if result == InspectionResult.CLEARED or not self.inspect_enabled:
-                if self._is_complete(db_t, t):
-                    self._mark_ready(session, db_t, t, updates, wanted)
-            else:
-                self._take_final_snapshot(db_t, t)
         elif reason := self._check_dead(db_t, t):
             self._terminate(db_t, QueueState.STALLED, reason)
         else:
             self._set_if_slow(db_t, t)
-            self._refresh_snapshot(db_t, t)
+            if not t.get('files') or not self._sync_selection(db_t, t, updates):
+                db_t.snapshot = None
+                return
+
+            complete = self._is_complete(db_t, t)
+            if self.inspect_enabled and result is None:
+                self._take_snapshot(db_t, t, complete)
+            elif complete and (result == InspectionResult.CLEARED or not self.inspect_enabled):
+                self._mark_ready(session, db_t, t, updates, db_t.select_files)
 
     @staticmethod
     def _has_metadata(t):
         return t.total_size > 0 
 
-    def _apply_select(self, session, db_t, t, updates):
+    def _sync_selection(self, db_t, t, updates):
         if not db_t.select_files:
-            return None
+            return True
         wanted = set(db_t.select_files)
-        if not self._has_metadata(t):
-            return wanted
         files = t['files']
-        if not files:
-            return wanted
-
         have = {f['index'] for f in files}
         if wanted - have:
-            self._terminate(db_t, QueueState.INVALID, f"Select referenced files not in torrent: {sorted(wanted - have)}")
-            return None
+            self._terminate(db_t, QueueState.FAILED, f"Missing selected file IDs: {sorted(wanted - have)}")
+            updates.pause.append(db_t.hash)
+            return False
 
-        enable = [f['index'] for f in files if f['index'] in wanted and f['priority'] == 0]
-        disable = [f['index'] for f in files if f['index'] not in wanted and f['priority'] != 0]
+        enabled = {f['index'] for f in files if f['priority'] > 0}
+        enable = sorted(wanted - enabled)
+        disable = sorted(enabled - wanted)
         if enable or disable:
             updates.select.append((db_t.hash, enable, disable))
-        else:
-            self._clear_select(session, db_t)
-            if db_t.select_files is None and db_t.inspection is None:
-                self._take_snapshot(db_t, t)
-        return wanted
-
-    def _clear_select(self, session, db_t):
-        stmt = (
-            update(Torrent)
-            .where(Torrent.hash == db_t.hash, Torrent.select_files == db_t.select_files)
-            .values(select_files=None)
-            .execution_options(synchronize_session=False)
-        )
-        session.execute(stmt)
-        session.refresh(db_t, ['select_files'])
+            return False
+        return True
 
     @staticmethod
     def _is_complete(db_t, t):
+        enabled = [f for f in t['files'] if f['priority'] > 0]
         return (
             db_t.client_state == ClientState.COMPLETED
-            and db_t.select_files is None
-            and all(f['progress'] >= 1 for f in t['files'] if f['priority'] > 0)
+            and bool(enabled)
+            and all(f['progress'] == 1 for f in enabled)
         )
     
 
@@ -153,28 +141,15 @@ class TorrentManager:
 
 
 
-    def _refresh_snapshot(self, db_t, t):
-        if not self.inspect_enabled or db_t.inspection is not None or not self._has_metadata(t):
-            return
-        if db_t.client_state == ClientState.PAUSED and db_t.snapshot_at is not None:
-            return
-        self._take_snapshot(db_t, t)
-
-    def _take_final_snapshot(self, db_t, t):
-        if (db_t.snapshot or {}).get('is_final'):
-            return
-        self._take_snapshot(db_t, t)
-
-    def _take_snapshot(self, db_t, t):
-        db_t.snapshot = {
-            'torrent': {k: v for k, v in dict(t).items() if k != 'files'},
-            'files': t['files'],
-            'is_final': self._is_complete(db_t, t),
-        }
-        db_t.snapshot_at = datetime.datetime.now()
-
-
-
+    @staticmethod
+    def _take_snapshot(db_t, t, complete):
+        fields = ('index', 'name', 'size', 'progress', 'priority')
+        files = [{key: f[key] for key in fields} for f in t['files']]
+        files.sort(key=lambda f: f['index'])
+        snapshot = {'files': files, 'is_final': complete}
+        if snapshot != db_t.snapshot:
+            db_t.snapshot = snapshot
+            db_t.update_num += 1
 
 
     def _mark_ready(self, session, db_t, t, updates, wanted=None):
@@ -362,7 +337,7 @@ class TorrentManager:
                     t.dead_since = None
 
                     t.reason = None
-                    t.snapshot = t.snapshot_at = t.inspection = None
+                    t.snapshot = t.inspection = None
                     t.select_files = None
 
                     t.keep_files = False

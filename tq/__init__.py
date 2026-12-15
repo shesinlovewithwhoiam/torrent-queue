@@ -5,7 +5,7 @@ from .api import (
 from .manage import TorrentManager
 from .models import ClientState, QueueState
 from .exceptions import Cancelled, SelectionError
-from .workers import Inspection
+from .inspection import Inspection, Selection
 from .pipeline import Pipeline
 from .queue import Queue
 
@@ -14,5 +14,5 @@ __all__ = [
     'Accept', 'Reject', 'Done', 'Decision', 'Outcome',
     'validate_decision', 'validate_outcome',
     'Cancelled', 'SelectionError',
-    'Inspection', 'Download', 'FileProgress', 'LocalFile', 'Progress',
+    'Inspection', 'Selection', 'Download', 'FileProgress', 'LocalFile', 'Progress',
 ]
