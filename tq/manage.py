@@ -1,4 +1,4 @@
-from sqlalchemy import select, insert, func, and_, or_
+from sqlalchemy import select, insert, update, func, and_, or_
 import datetime
 import logging
 import time
@@ -9,8 +9,8 @@ from .models import (
     Torrent,
     InspectionResult,
     set_queue_state,
-    SHOULD_DELETE,
 )
+from .api import _validate_cleanup
 from .client import TorrentClient, ClientUpdate
 
 
@@ -19,7 +19,9 @@ logger = logging.getLogger(__name__)
 
 
 class TorrentManager:
-    def __init__(self, config, session, inspect):
+    def __init__(self, config, session, inspect, *, on_stall="keep"):
+        _validate_cleanup(on_stall)
+        self.on_stall = on_stall
         self.config = config
         self.session = session
 
@@ -39,9 +41,15 @@ class TorrentManager:
         with self.session() as session:
             stmt = select(Torrent.hash, Torrent.selection_version).where(Torrent.queue_state == QueueState.ACTIVE)
             versions = dict(session.execute(stmt).all())
-        info = self.client.torrents_info()
+            pending = set(session.scalars(select(Torrent.hash).where(Torrent.pending_cleanup.is_not(None))))
+        info = list(self.client.torrents_info())
+        absent = pending.difference(t.hash for t in info)
         updates = self._update_state(info, versions)
         self.client.apply(updates)
+        handled = absent.union(updates.remove, updates.delete)
+        if handled:
+            with self.session.begin() as session:
+                session.execute(update(Torrent).where(Torrent.hash.in_(handled)).values(pending_cleanup=None))
 
     def _update_state(self, info, versions):
         updates = ClientUpdate()
@@ -61,16 +69,16 @@ class TorrentManager:
 
                 if db_t.queue_state == QueueState.ACTIVE:
                     self._handle_queued(session, db_t, t, updates)
-                
-                if db_t.queue_state in SHOULD_DELETE:
-                    if db_t.keep_files:
-                        logger.info(f"Removing, keeping files ({db_t.queue_state}): {db_t}")
+
+                if db_t.queue_state in (QueueState.FAILED, QueueState.INTERRUPTED):
+                    if not t.state_enum.is_stopped:
+                        updates.pause.append(db_t.hash)
+                elif db_t.queue_state in (QueueState.DONE, QueueState.INVALID, QueueState.STALLED):
+                    if db_t.pending_cleanup == "keep":
                         updates.remove.append(db_t.hash)
-                    else:
-                        logger.info(f"Deleting ({db_t.queue_state}): {db_t}")
+                    elif db_t.pending_cleanup == "delete":
                         updates.delete.append(db_t.hash)
-                    
-            
+
             self._reset_removed(session, in_client)
             self._limit(session, updates)
             session.commit()
@@ -81,13 +89,9 @@ class TorrentManager:
     def _handle_queued(self, session, db_t, t, updates):
         result = db_t.inspection
 
-        if result == InspectionResult.REJECTED:
-            self._terminate(db_t, QueueState.INVALID, db_t.reason or "Inspector rejected this torrent")
-        elif result == InspectionResult.FAILED:
-            self._terminate(db_t, QueueState.FAILED, db_t.reason or "Inspector failed")
-            updates.pause.append(db_t.hash)
-        elif reason := self._check_dead(db_t, t):
+        if reason := self._check_dead(db_t, t):
             self._terminate(db_t, QueueState.STALLED, reason)
+            db_t.pending_cleanup = self.on_stall
         else:
             self._set_if_slow(db_t, t)
             if not t.get('files') or not self._sync_selection(db_t, t, updates):
@@ -98,7 +102,7 @@ class TorrentManager:
             if self.inspect_enabled and result is None:
                 self._take_snapshot(db_t, t, complete)
             elif complete and (result == InspectionResult.CLEARED or not self.inspect_enabled):
-                self._mark_ready(session, db_t, t, updates)
+                self._mark_ready(session, db_t, t)
 
     @staticmethod
     def _has_metadata(t):
@@ -112,7 +116,6 @@ class TorrentManager:
         have = {f['index'] for f in files}
         if wanted - have:
             self._terminate(db_t, QueueState.FAILED, f"Missing selected file IDs: {sorted(wanted - have)}")
-            updates.pause.append(db_t.hash)
             return False
 
         enabled = {f['index'] for f in files if f['priority'] > 0}
@@ -135,6 +138,8 @@ class TorrentManager:
 
     def _terminate(self, db_t, state, reason):
         db_t.reason = reason
+        if state == QueueState.FAILED:
+            db_t.failed_during = "download"
         logger.info(f"{state}: {reason}: {db_t}")
         set_queue_state(db_t, state)
 
@@ -152,14 +157,13 @@ class TorrentManager:
             db_t.update_num += 1
 
 
-    def _mark_ready(self, session, db_t, t, updates):
+    def _mark_ready(self, session, db_t, t):
         enabled = [f for f in t['files'] if f['priority'] > 0]
         if db_t.inspection == InspectionResult.CLEARED:
             approved = sorted((f.file_id, f.filename, f.size) for f in db_t.files)
             actual = sorted((f['index'], f['name'], f['size']) for f in enabled)
             if actual != approved or [i for i, _, _ in approved] != db_t.select_files:
                 self._terminate(db_t, QueueState.FAILED, "Completed files differ from approved files")
-                updates.pause.append(db_t.hash)
                 return
         else:
             db_t.select_files = sorted(f['index'] for f in enabled)
@@ -317,7 +321,7 @@ class TorrentManager:
                         and_(Torrent.client_state == ClientState.DOWNLOADING, ~Torrent.is_slow),
                     ),
                 ),
-                Torrent.queue_state.in_([QueueState.READY, QueueState.PROCESSING, QueueState.FAILED])
+                Torrent.queue_state.in_([QueueState.READY, QueueState.PROCESSING, QueueState.FAILED, QueueState.INTERRUPTED])
             )
         )
         return session.scalar(stmt)
@@ -351,8 +355,8 @@ class TorrentManager:
                     t.select_files = None
                     t.process_data = None
 
-                    t.keep_files = False
-  
+                    t.pending_cleanup = None
+
                     t.files.clear()
                     logger.info(f"Deprioritizing removed torrent: {t}. Queue position: {t.queue_position} -> {max_pos + i}")
                     t.queue_position = max_pos + i

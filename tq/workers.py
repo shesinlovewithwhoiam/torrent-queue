@@ -1,5 +1,6 @@
 import os
 import threading
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import monotonic
@@ -9,10 +10,13 @@ from uuid import uuid4
 
 from sqlalchemy import case, select, update
 
-from .api import Accept, Download, File, LocalFile, Torrent as TorrentInfo, validate_decision
+from .api import (
+    Accept, Download, File, LocalFile, Reject, Torrent as TorrentInfo,
+    validate_decision, validate_outcome,
+)
 from .exceptions import Cancelled, SelectionError
 from .inspection import Inspection
-from .models import File as StoredFile, InspectionResult, QueueState, Torrent
+from .models import File as StoredFile, InspectionResult, QueueState, Torrent, set_queue_state
 from .utils import local_path
 
 
@@ -42,6 +46,29 @@ class Worker:
         )
         row = session.execute(stmt).mappings().one_or_none()
         return Run(**row) if row else None
+
+    def _end_run(self, run, state, *, reason=None, cleanup=None, details=None):
+        with self.session.begin() as s:
+            s.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            torrent = s.get(Torrent, run.hash)
+            if torrent is None or torrent.owner_id != run.owner_id or torrent.queue_state != self._claimed_state:
+                raise Cancelled("Worker no longer owns this torrent")
+            if state != QueueState.INTERRUPTED:
+                run.check()
+
+            if self._claimed_state == QueueState.ACTIVE:
+                torrent.inspection = InspectionResult.REJECTED if state == QueueState.INVALID else InspectionResult.FAILED
+            torrent.reason = reason
+            torrent.pending_cleanup = cleanup
+            if state == QueueState.FAILED:
+                torrent.failed_during = "inspection" if self._claimed_state == QueueState.ACTIVE else "processing"
+                torrent.traceback = details
+            set_queue_state(torrent, state)
+
+    def _fail(self, run, error):
+        reason = f"{type(error).__name__}: {error}"
+        details = "".join(traceback.format_exception(error))
+        self._end_run(run, QueueState.FAILED, reason=reason, details=details)
 
 
 @dataclass
@@ -161,6 +188,8 @@ class _QueueBackend:
 
 
 class InspectWorker(Worker):
+    _claimed_state = QueueState.ACTIVE
+
     def _make_inspection(self, run, initial_state=None):
         torrent = TorrentInfo(run.hash, run.name, run.magnet, run.meta)
         backend = _QueueBackend(run, self.session, self.save_dir)
@@ -175,9 +204,21 @@ class InspectWorker(Worker):
                 Torrent.snapshot.is_not(None),
             )
 
+    def _finish(self, job, decision):
+        run = job._backend.run
+        run.check()
+        if isinstance(decision, Reject):
+            self._end_run(run, QueueState.INVALID, reason=decision.reason, cleanup=decision.cleanup)
+            return
+        try:
+            self._accept(job, decision)
+        except (TypeError, ValueError) as error:
+            self._fail(run, error)
+            raise
+
     def _accept(self, job, decision):
         if not isinstance(decision, Accept):
-            raise TypeError("Expected Accept")
+            raise TypeError("Inspector must return Accept or Reject")
         validate_decision(decision, job.files)
         run = job._backend.run
         run.check()
@@ -197,6 +238,8 @@ class InspectWorker(Worker):
 
 
 class ProcessWorker(Worker):
+    _claimed_state = QueueState.PROCESSING
+
     def _next(self):
         with self.session.begin() as s:
             return self._claim_next(
@@ -205,7 +248,26 @@ class ProcessWorker(Worker):
                 queue_state=QueueState.PROCESSING,
             )
 
+    def _finish(self, run, outcome):
+        run.check()
+        try:
+            validate_outcome(outcome)
+        except TypeError as error:
+            self._fail(run, error)
+            raise
+        self._end_run(run, QueueState.DONE, cleanup=outcome.cleanup)
+
+    def _interrupt(self, run, reason):
+        self._end_run(run, QueueState.INTERRUPTED, reason=reason)
+
     def _make_download(self, run):
+        try:
+            return self._load_download(run)
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            self._fail(run, error)
+            raise
+
+    def _load_download(self, run):
         run.check()
         with self.session() as s:
             torrent = s.scalar(select(Torrent).where(

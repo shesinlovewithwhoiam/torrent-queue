@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 
-from .api import Decision, Download, Outcome, _optional_json_dict, _validate_cleanup
+from .api import Decision, Done, Download, _optional_json_dict, _validate_cleanup
 
 
 def _validate_callback(fn: Callable | None, name: str) -> None:
@@ -37,7 +37,7 @@ def _validate_callback(fn: Callable | None, name: str) -> None:
 @dataclass(frozen=True, init=False)
 class Pipeline:
     inspect: Callable[[object], Decision] | None
-    process: Callable[[Download], Outcome] | None
+    process: Callable[[Download], Done] | None
     on_stall: str
     _initial_state: dict[str, object] = field(repr=False)
 
@@ -45,7 +45,7 @@ class Pipeline:
         self,
         *,
         inspect: Callable[[object], Decision] | None = None,
-        process: Callable[[Download], Outcome] | None = None,
+        process: Callable[[Download], Done] | None = None,
         initial_state: dict | None = None,
         on_stall: str = "keep",
     ):

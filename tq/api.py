@@ -193,11 +193,9 @@ def validate_decision(result, all_files):
 
 
 def validate_outcome(result):
-    if not isinstance(result, (Done, Reject)):
-        raise TypeError("Processor must return Done or Reject")
+    if not isinstance(result, Done):
+        raise TypeError("Processor must return Done")
     return result
 
 
-
 Decision = Accept | Reject
-Outcome = Done | Reject

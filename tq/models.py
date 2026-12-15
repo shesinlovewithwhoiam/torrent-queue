@@ -28,7 +28,8 @@ class QueueState(enum.StrEnum):
     ACTIVE = 'ACTIVE' # in client and downloading
     READY = 'READY' # ready to process
     PROCESSING = 'PROCESSING'
-    DONE = 'DONE' # processed and ready to delete
+    DONE = 'DONE'
+    INTERRUPTED = 'INTERRUPTED'
     STALLED = 'STALLED'
     INVALID = 'INVALID'
     FAILED = 'FAILED' # failed to process, but not invalid
@@ -52,6 +53,7 @@ class Torrent(Base):
     time_began: Mapped[Optional[datetime.datetime]]
     reason: Mapped[Optional[str]]
     traceback: Mapped[Optional[str]]
+    failed_during: Mapped[Optional[str]]
 
     is_slow: Mapped[bool] = mapped_column(default=False)
     slow_since: Mapped[Optional[datetime.datetime]]
@@ -66,7 +68,7 @@ class Torrent(Base):
     inspection: Mapped[Optional[str]]
     
     select_files: Mapped[Optional[list]] = mapped_column(JSON)
-    keep_files: Mapped[bool] = mapped_column(default=False)
+    pending_cleanup: Mapped[Optional[str]]
 
 
     def __repr__(self):
@@ -89,14 +91,13 @@ STATE_CHANGE_VALID = {
     QueueState.PENDING: {QueueState.ACTIVE},
     QueueState.ACTIVE: {QueueState.READY, QueueState.STALLED, QueueState.INVALID, QueueState.PENDING, QueueState.FAILED},
     QueueState.READY: {QueueState.PROCESSING, QueueState.PENDING},
-    QueueState.PROCESSING: {QueueState.DONE, QueueState.FAILED, QueueState.READY},
+    QueueState.PROCESSING: {QueueState.DONE, QueueState.FAILED, QueueState.INTERRUPTED},
+    QueueState.INTERRUPTED: set(),
     QueueState.DONE: set(),
     QueueState.STALLED: set(),
     QueueState.INVALID: set(),
     QueueState.FAILED: {QueueState.READY},
 }
-
-SHOULD_DELETE = {QueueState.DONE, QueueState.STALLED, QueueState.INVALID} # TODO: adjustable whetehr delete on fail?
 
 
 def set_queue_state(t, new):
