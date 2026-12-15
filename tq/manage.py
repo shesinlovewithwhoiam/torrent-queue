@@ -1,14 +1,8 @@
 from sqlalchemy import select, insert, update, func, and_, or_
-from dataclasses import dataclass, field
 import datetime
-import polars as pl
-import os
 import logging
-import qbittorrentapi
 import time
-from .utils import get_hash
 from .models import (
-    Base,
     ClientState,
     File,
     QueueState,
@@ -34,45 +28,6 @@ class TorrentManager:
 
         self.inspect_enabled = inspect
         logger.info(f"Inspection {'on' if inspect else 'off (no inspector registered)'}")
-
-
-    def build_db(self, df, engine):
-        logger.info(f"Rebuilding database...")
-
-        if 'magnet' not in df.columns:
-            raise ValueError("Data must contain a 'magnet' column")
-        if 'queue_position' in df.columns:
-            raise ValueError("The 'queue_position' column is reserved for queue ordering")
-
-        hashes = []
-        for row, magnet in enumerate(df['magnet'], start=1):
-            try:
-                hashes.append(get_hash(magnet))
-            except Exception as e:
-                raise ValueError(f"Failed to compute hash for row {row}: {e}")
-
-        df = df.with_columns(pl.Series('hash', hashes, dtype=pl.String))
-
-        dupes = df.with_row_index('row', offset=1).filter(pl.col('hash').is_duplicated())
-        if len(dupes) > 0:
-            rows = dupes['row'].to_list()
-            raise ValueError(f"{len(rows)} duplicate hashes found in CSV data.")
-
-        df = df.with_row_index('queue_position', offset=1)
-
-        Base.metadata.drop_all(engine)
-        Base.metadata.create_all(engine)
-        self._insert_tasks(df)
-        logger.info(f"Database built with {len(df)} torrents.")
-
-    def _insert_tasks(self, df):
-        meta_cols = [c for c in df.columns if c not in ('hash', 'magnet', 'queue_position')]
-        rows = df.to_dicts()
-        for row in rows:
-            row['meta'] = {c: row.pop(c) for c in meta_cols}
-        with self.session() as session:
-            session.execute(insert(Torrent), rows)
-            session.commit()
 
 
     def update(self):

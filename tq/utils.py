@@ -11,16 +11,20 @@ def load_toml(path):
 
 
 def get_hash(magnet):
+    if not isinstance(magnet, str):
+        raise ValueError("Expected a magnet link")
     parsed = urllib.parse.urlparse(magnet)
-    params = urllib.parse.parse_qs(parsed.query)
-    xt = params['xt'][0]
-    hash = xt.removeprefix('urn:btih:')
-    if len(hash) == 32:
-        return base64.b16encode(base64.b32decode(hash)).decode().lower()
-    elif len(hash) == 40:
-        return hash.lower()
-    else:
-        raise ValueError(f"Hash length is {len(hash)}")
+    if parsed.scheme != "magnet":
+        raise ValueError("Expected a magnet link")
+    for xt in urllib.parse.parse_qs(parsed.query).get("xt", []):
+        prefix, _, value = xt.rpartition(":")
+        if prefix.lower() != "urn:btih":
+            continue
+        if len(value) == 32:
+            return base64.b32decode(value, casefold=True).hex()
+        if len(value) == 40:
+            return base64.b16decode(value, casefold=True).hex()
+    raise ValueError("Missing or invalid torrent hash")
 
 
 def local_path(root, file, *, required):
