@@ -33,7 +33,7 @@ class Inspection:
         )
         self._by_index = {file.index: file for file in self._files}
         enabled = tuple(self._by_index[i] for i in sorted(status.enabled_ids))
-        self._current = Selection(self, status.attempt_id, status.selection_version, enabled)
+        self._selection = Selection(self, status.attempt_id, status.selection_version, enabled)
 
     @property
     def torrent(self):
@@ -44,11 +44,11 @@ class Inspection:
         return self._files
 
     @property
-    def current(self):
-        if self._current is None:
+    def selection(self):
+        if self._selection is None:
             self.check_cancelled()
             raise SelectionError("No confirmed selection")
-        return self._current
+        return self._selection
 
     @property
     def state(self) -> dict:
@@ -90,14 +90,14 @@ class Inspection:
             if self._by_index.get(file.index) is not file:
                 raise ValueError(f"File {file.index} does not belong to this inspection")
 
-        current = self.current
+        current = self.selection
         status = current._get_new_status()
         if files == current.files:
             return current
 
         backend = self._backend
         ids = tuple(file.index for file in files)
-        self._current = None
+        self._selection = None
         selection_version, deadline = backend.request(ids)
         pending = Selection(self, current._attempt_id, selection_version, files)
 
@@ -107,7 +107,7 @@ class Inspection:
             if status is None:
                 raise SelectionError("Timed out confirming file selection")
             if pending._matches(status):
-                self._current = pending
+                self._selection = pending
                 return pending
 
 
@@ -133,7 +133,7 @@ class Selection:
 
     def _check(self):
         self._job.check_cancelled()
-        if self._job.current is not self:
+        if self._job.selection is not self:
             raise SelectionError("Selection has been replaced")
 
     def _get_new_status(self, after_update_num=None):
