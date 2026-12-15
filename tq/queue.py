@@ -1,4 +1,5 @@
-from collections.abc import Mapping
+from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 
 import polars as pl
@@ -6,30 +7,67 @@ from sqlalchemy import URL, create_engine, event, insert, inspect
 from sqlalchemy.orm import sessionmaker
 
 from .api import _validate_json_dict
+from .client import QBittorrent
 from .models import Base, Torrent
-from .utils import get_hash, load_toml
+from .utils import get_hash
 
 
+@dataclass(frozen=True, kw_only=True, eq=False)
 class Queue:
-    def __init__(self, config=None):
-        self._source = config
-        self._config = None
-        self._database = None
+    save_path: str | Path
+    db_path: str | Path
+    max_active: int
 
-    @property
-    def config(self):
-        if self._config is None:
-            if self._source is None:
-                raise RuntimeError("Config not set. Pass it to tq.Queue(...) or call use_config()")
-            self._config = dict(self._source) if isinstance(self._source, Mapping) else load_toml(self._source)
-        return self._config
+    client: QBittorrent = field(default_factory=QBittorrent)
+    category: str = "tq"
+    container_save_path: str | None = None
+    log_dir: str | Path | None = None
 
-    def use_config(self, source):
-        if self._database is not None:
-            self.engine.dispose()
-        self._source = source
-        self._config = None
-        self._database = None
+    max_inspectors: int | None = None
+    sequential: bool = False
+    first_last: bool = False
+
+    slow_below: float | None = None
+    slow_after: float | None = None
+    recover_above: float | None = None
+    dead_timeout: float | None = None
+    metadata_timeout: float | None = None
+
+    _database: tuple | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        if not isinstance(self.client, QBittorrent):
+            raise TypeError("client must be a QBittorrent instance")
+        if not isinstance(self.category, str) or not self.category.strip():
+            raise ValueError("category must not be blank")
+        if self.max_inspectors is None:
+            object.__setattr__(self, "max_inspectors", self.max_active)
+
+        slow = (self.slow_below, self.slow_after, self.recover_above)
+        if None in slow and slow != (None, None, None):
+            raise ValueError("Set slow_below, slow_after and recover_above together")
+
+        for name in ("max_active", "max_inspectors"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in ("sequential", "first_last"):
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a boolean")
+        for name in ("slow_below", "slow_after", "recover_above", "dead_timeout", "metadata_timeout"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if type(value) not in (int, float) or not isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a finite nonnegative number")
+
+        for name in ("save_path", "db_path", "log_dir"):
+            path = getattr(self, name)
+            if name == "log_dir" and path is None:
+                continue
+            if isinstance(path, str) and not path.strip():
+                raise ValueError(f"{name} must not be blank")
+            object.__setattr__(self, name, Path(path).expanduser().absolute())
 
     @property
     def sessionmaker(self):
@@ -39,10 +77,6 @@ class Queue:
     def engine(self):
         return self._open()[1]
 
-    @property
-    def db_path(self):
-        return Path(self.config['data']['db_path']).expanduser()
-
     def _open(self):
         if self._database is None:
             if not self.db_path.is_file():
@@ -51,7 +85,7 @@ class Queue:
             if not set(Base.metadata.tables).issubset(inspect(engine).get_table_names()):
                 engine.dispose()
                 raise ValueError(f"Queue not initialized: {self.db_path}")
-            self._database = sessions, engine
+            object.__setattr__(self, "_database", (sessions, engine))
         return self._database
 
     def create_from_csv(self, path, *, overwrite=False):
@@ -76,7 +110,7 @@ class Queue:
 
         if self._database is not None:
             self.engine.dispose()
-        self._database = sessions, engine
+        object.__setattr__(self, "_database", (sessions, engine))
 
 
 def _read_torrents(path):

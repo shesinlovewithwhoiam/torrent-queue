@@ -19,13 +19,13 @@ logger = logging.getLogger(__name__)
 
 
 class TorrentManager:
-    def __init__(self, config, session, inspect, *, on_stall="keep"):
+    def __init__(self, queue, *, inspect, on_stall="keep"):
         _validate_cleanup(on_stall)
         self.on_stall = on_stall
-        self.config = config
-        self.session = session
+        self.queue = queue
+        self.session = queue.sessionmaker
 
-        self.client = TorrentClient(self.config['qbit'])
+        self.client = TorrentClient(queue)
         self.running = True
 
         self.inspect_enabled = inspect
@@ -205,7 +205,7 @@ class TorrentManager:
             
 
     def _set_if_slow(self, db_t, t):
-        if db_t.client_state != ClientState.DOWNLOADING:
+        if self.queue.slow_below is None or db_t.client_state != ClientState.DOWNLOADING:
             db_t.slow_since = None
             db_t.is_slow = False
             return
@@ -213,15 +213,14 @@ class TorrentManager:
         speed = t.dlspeed / 1000**2 # B/s -> MB/s
         now = datetime.datetime.now()
 
-        slow_cfg = self.config['management']['slow_cls']
-        if speed < slow_cfg['slow_threshold']:
+        if speed < self.queue.slow_below:
             if db_t.slow_since is None:
                 db_t.slow_since = now
-            elif not db_t.is_slow and (now - db_t.slow_since).total_seconds() >= slow_cfg['min_time']:
+            elif not db_t.is_slow and (now - db_t.slow_since).total_seconds() >= self.queue.slow_after:
                 db_t.is_slow = True
                 # self.client.torrents_add_tags(tags='slow', torrent_hashes=db_t.hash)
                 logger.info(f"Slowed: {db_t}")
-        elif speed > slow_cfg['unslow_threshold']:
+        elif speed > self.queue.recover_above:
             if db_t.is_slow:
                 logger.info(f"Recovered: {db_t}")
             db_t.slow_since = None
@@ -235,19 +234,19 @@ class TorrentManager:
             db_t.dead_since = None
             return None
 
-        cfg = self.config['management'].get('dead_cls', {})
-        timeout = cfg.get('timeout')
+        timeout = self.queue.dead_timeout
         now = datetime.datetime.now()
 
         if not self._has_metadata(t):
             # Note on edge case: torrent limited before metadata is downloaded, then resumed after timeout. Marked as dead since reference is time_began. 
             db_t.dead_since = None
-            metadata_timeout = cfg.get('metadata_timeout', timeout)
+            metadata_timeout = self.queue.metadata_timeout
             if metadata_timeout is not None and db_t.time_began and (now - db_t.time_began).total_seconds() >= metadata_timeout:
                 return f"No metadata after {metadata_timeout} seconds"
             return None
 
         if timeout is None:
+            db_t.dead_since = None
             return None
 
         if t.dlspeed == 0:
@@ -270,9 +269,7 @@ class TorrentManager:
     # MARK: Limiter
     def _limit(self, session, updates):
         active = self._count_active(session)
-        maxa = self.config['management']['max_active']
-
-        diff = maxa - active
+        diff = self.queue.max_active - active
 
         if diff > 0:
             stmt = (

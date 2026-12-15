@@ -1,8 +1,6 @@
-import os
 import threading
 import traceback
 from dataclasses import dataclass, field
-from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 from typing import Optional
@@ -21,10 +19,10 @@ from .utils import local_path
 
 
 class Worker:
-    def __init__(self, config, session, fn):
-        self.session = session
+    def __init__(self, queue, fn):
+        self.session = queue.sessionmaker
         self.fn = fn
-        self.save_dir = Path(os.path.abspath(os.path.expanduser(config['qbit']['save_path'])))
+        self.save_dir = queue.save_path
 
     def _claim_next(self, session, *conditions, **changes):
         next_hash = (

@@ -1,9 +1,22 @@
 import qbittorrentapi
-import os
 from dataclasses import dataclass, field
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, kw_only=True)
+class QBittorrent:
+    host: str = "localhost"
+    port: int = 8080
+    username: str | None = None
+    password: str | None = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if not isinstance(self.host, str) or not self.host.strip():
+            raise ValueError("host must not be blank")
+        if type(self.port) is not int or not 1 <= self.port <= 65535:
+            raise ValueError("port must be between 1 and 65535")
 
 
 @dataclass
@@ -17,24 +30,24 @@ class ClientUpdate:
 
 
 class TorrentClient:
-    def __init__(self, config):
-        self.category = config['category']
-        self.sequential = config.get('sequential', False)
-
+    def __init__(self, queue):
+        self.category = queue.category
+        self.sequential = queue.sequential
+        self.first_last = queue.first_last
+        config = queue.client
         client = qbittorrentapi.Client(
-            host=config['host'],
-            port=config['port'],
-            username=config['username'],
-            password=config['password'],
+            host=config.host,
+            port=config.port,
+            username=config.username,
+            password=config.password,
         )
         try:
             client.auth_log_in()
         except Exception as e:
             raise RuntimeError("Failed to connect to qBittorrent") from e
 
-        local_path = os.path.abspath(os.path.expanduser(config['save_path']))
-        save_path = config.get('container_save_path', local_path)
-        os.makedirs(local_path, exist_ok=True)
+        queue.save_path.mkdir(parents=True, exist_ok=True)
+        save_path = queue.container_save_path or str(queue.save_path)
 
         categories = client.torrent_categories.categories
         if self.category not in categories:
@@ -73,7 +86,7 @@ class TorrentClient:
                 category=self.category,
                 use_auto_torrent_management=True,
                 is_sequential_download=self.sequential,
-                is_first_last_piece_priority=self.sequential,
+                is_first_last_piece_priority=self.first_last,
             )
             self._client.torrents_set_share_limits(
                 torrent_hashes=[torrent_hash for torrent_hash, _ in updates.add],
