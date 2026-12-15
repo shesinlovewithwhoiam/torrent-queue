@@ -1,19 +1,15 @@
-import datetime
-import logging
 import math
 import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 from sqlalchemy import select, update
 from collections.abc import Iterator
 
 from .exceptions import Cancelled
 from .models import File, QueueState, Torrent
-
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -91,13 +87,36 @@ class Worker:
         self.fn = fn
         self.save_dir = Path(os.path.abspath(os.path.expanduser(config['qbit']['save_path'])))
 
+    def _claim_next(self, session, *conditions, **changes):
+        next_hash = (
+            select(Torrent.hash)
+            .where(Torrent.owner_id.is_(None), *conditions)
+            .order_by(Torrent.queue_position)
+            .limit(1)
+            .scalar_subquery()
+        )
+        stmt = (
+            update(Torrent)
+            .where(Torrent.hash == next_hash)
+            .values(owner_id=uuid4().hex, **changes)
+            .returning(
+                Torrent.hash, Torrent.owner_id, Torrent.name,
+                Torrent.magnet, Torrent.meta, Torrent.saved_state,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        row = session.execute(stmt).mappings().one_or_none()
+        return Run(**row) if row else None
+
 
 @dataclass
 class Run:
     hash: str
+    owner_id: str
     name: Optional[str]
-    time_began: Optional[datetime.datetime]
+    magnet: str
     meta: dict
+    saved_state: Optional[dict]
     cancel: threading.Event = field(default_factory=threading.Event)
     cause: Optional[str] = None
     completed_at: Optional[float] = None
@@ -108,13 +127,20 @@ class Run:
             raise Cancelled(self.cause)
 
 
-def _fence(run):
+def _inspection_owner(run):
     return (
         Torrent.hash == run.hash,
         Torrent.queue_state == QueueState.ACTIVE,
         Torrent.inspection.is_(None),
-        Torrent.time_began == run.time_began,
+        Torrent.owner_id == run.owner_id,
     )
+
+
+def _update_inspection(session, run, **changes):
+    stmt = update(Torrent).where(*_inspection_owner(run)).values(**changes)
+    with session.begin() as s:
+        if s.execute(stmt).rowcount != 1:
+            raise Cancelled("Inspection no longer owns this torrent")
 
 
 def _file_indices(files):
@@ -147,12 +173,10 @@ class Inspection:
         self._run.check()
         stmt = select(
             Torrent.snapshot, Torrent.select_files, Torrent.meta,
-            Torrent.queue_state, Torrent.time_began, Torrent.inspection,
-        ).where(Torrent.hash == self.hash)
+        ).where(*_inspection_owner(self._run))
         with self._session() as s:
             row = s.execute(stmt).one_or_none()
-        if (row is None or row.queue_state != QueueState.ACTIVE or row.inspection is not None
-                or row.time_began != self._run.time_began or row.snapshot is None):
+        if row is None or row.snapshot is None:
             raise Cancelled("torrent changed")
         return row
 
@@ -196,82 +220,32 @@ class Inspection:
             span = f"indices {min(have)} to {max(have)}" if have else "no files"
             raise ValueError(f"t.select got file indices that are not in this torrent: {missing}. It has {len(have)} files ({span})")
 
-        stmt = update(Torrent).where(*_fence(self._run)).values(select_files=indices).execution_options(synchronize_session=False)
-        with self._session() as s:
-            written = s.execute(stmt).rowcount == 1
-            s.commit()
-        if not written:
-            raise Cancelled("torrent changed")
-
-
+        _update_inspection(self._session, self._run, select_files=indices)
 
 
 class InspectWorker(Worker):
-    def _eligible(self):
-        stmt = select(Torrent.hash, Torrent.name, Torrent.time_began, Torrent.client_state, Torrent.meta).where(
-            Torrent.queue_state == QueueState.ACTIVE,
-            Torrent.inspection.is_(None),
-            Torrent.snapshot_at.is_not(None),
-        )
-        with self.session() as s:
-            return {r.hash: r for r in s.execute(stmt)}
+    def _next(self):
+        with self.session.begin() as s:
+            return self._claim_next(
+                s,
+                Torrent.queue_state == QueueState.ACTIVE,
+                Torrent.inspection.is_(None),
+                Torrent.snapshot.is_not(None),
+            )
+
+    def _release(self, run):
+        _update_inspection(self.session, run, owner_id=None)
+
 
 class ProcessWorker(Worker):
-    def __init__(self, config, session, fn):
-        super().__init__(config, session, fn)
-        self._held = None
-
-    def _start(self):
-        stmt = (
-            update(Torrent)
-            .where(Torrent.queue_state == QueueState.PROCESSING)
-            .values(queue_state=QueueState.FAILED, reason="Processor died while processing this torrent")
-            .execution_options(synchronize_session=False)
-        )
-        with self.session() as s:
-            died = s.execute(stmt).rowcount
-            s.commit()
-        if died:
-            logger.warning(f"{died} torrent(s) were left in PROCESSING by an earlier run and are now FAILED")
-
     def _next(self):
-        due = (
-            select(Torrent.hash)
-            .where(Torrent.queue_state == QueueState.READY)
-            .order_by(Torrent.queue_position)
-            .limit(1)
-            .scalar_subquery()
-        )
-        stmt = (
-            update(Torrent)
-            .where(Torrent.hash == due, Torrent.queue_state == QueueState.READY)
-            .values(queue_state=QueueState.PROCESSING)
-            .returning(Torrent.hash, Torrent.name, Torrent.meta, Torrent.magnet)
-            .execution_options(synchronize_session=False)
-        )
-        with self.session() as s:
-            row = s.execute(stmt).one_or_none()
-            s.commit()
-            if row is None:
-                return None
-            self._held = row.hash
-            files = s.scalars(select(File).where(File.hash == row.hash).order_by(File.file_id)).all()
-
-        return build_process_info(row, files, self.save_dir)
-
-    def _cleanup(self):
-        if self._held is None:
-            return
-        try:
-            stmt = (
-                update(Torrent)
-                .where(Torrent.hash == self._held, Torrent.queue_state == QueueState.PROCESSING)
-                .values(queue_state=QueueState.READY)
-                .execution_options(synchronize_session=False)
+        with self.session.begin() as s:
+            run = self._claim_next(
+                s,
+                Torrent.queue_state == QueueState.READY,
+                queue_state=QueueState.PROCESSING,
             )
-            with self.session() as s:
-                s.execute(stmt)
-                s.commit()
-        except Exception:
-            logger.warning(f"Failed to release {self._held}. It stays PROCESSING and will be marked FAILED on the next start")
-        self._held = None
+            if run is None:
+                return None
+            files = s.scalars(select(File).where(File.hash == run.hash).order_by(File.file_id)).all()
+            return run, build_process_info(run, files, self.save_dir)

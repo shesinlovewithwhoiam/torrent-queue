@@ -48,6 +48,7 @@ class Torrent(Base):
     queue_position: Mapped[int] = mapped_column(unique=True)
     client_state: Mapped[ClientState] = mapped_column(default=ClientState.NONE)
     queue_state: Mapped[QueueState] = mapped_column(default=QueueState.PENDING)
+    owner_id: Mapped[Optional[str]]
     time_began: Mapped[Optional[datetime.datetime]]
     reason: Mapped[Optional[str]]
     traceback: Mapped[Optional[str]]
@@ -58,7 +59,7 @@ class Torrent(Base):
 
     # inspector
     saved_state: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
-    snapshot: Mapped[Optional[dict]] = mapped_column(JSON)
+    snapshot: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True))
     snapshot_at: Mapped[Optional[datetime.datetime]]
     inspection: Mapped[Optional[str]]
     
@@ -103,6 +104,7 @@ def set_queue_state(t, new):
     if new not in STATE_CHANGE_VALID[old]:
         raise ValueError(f"Illegal transition {old} -> {new} for {t}")
     logger.info(f"Queue state of {t}: {old} -> {new}")
+    t.owner_id = None
     t.queue_state = new
 
 

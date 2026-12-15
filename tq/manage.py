@@ -43,6 +43,7 @@ class TorrentManager:
     def _update_state(self, info):
         updates = ClientUpdate()
         with self.session() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             in_client = set()
             for t in info:
                 in_client.add(t.hash)
