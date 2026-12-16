@@ -27,6 +27,8 @@ class ClientUpdate:
     delete: list[str] = field(default_factory=list)
     remove: list[str] = field(default_factory=list)
     select: list[tuple[str, list[int], list[int]]] = field(default_factory=list)
+    toggle_sequential: list[str] = field(default_factory=list)
+    toggle_first_last: list[str] = field(default_factory=list)
 
 
 class TorrentClient:
@@ -104,6 +106,11 @@ class TorrentClient:
                     self._client.torrents_file_priority(torrent_hash=torrent_hash, file_ids=skip, priority=0)
                 if get:
                     self._client.torrents_file_priority(torrent_hash=torrent_hash, file_ids=get, priority=1)
+
+        if updates.toggle_sequential:
+            self._client.torrents_toggle_sequential_download(torrent_hashes=updates.toggle_sequential)
+        if updates.toggle_first_last:
+            self._client.torrents_toggle_first_last_piece_priority(torrent_hashes=updates.toggle_first_last)
 
         if updates.pause:
             logger.info(f"Pausing {len(updates.pause)} torrents in client: {updates.pause}")

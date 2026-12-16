@@ -20,6 +20,7 @@ from .utils import local_path
 
 class Worker:
     def __init__(self, queue, fn):
+        self.queue = queue
         self.session = queue.sessionmaker
         self.fn = fn
         self.save_dir = queue.save_path
@@ -133,11 +134,13 @@ class _QueueBackend:
         self.run.check()
         _update_inspection(self.session, self.run, saved_state=data)
 
-    def request(self, ids):
+    def request(self, ids, sequential, first_last):
         self.run.check()
         version = _update_inspection(
             self.session, self.run,
             select_files=list(ids),
+            sequential=sequential,
+            first_last=first_last,
             selection_version=Torrent.selection_version + 1,
             snapshot=None,
         )
@@ -160,6 +163,8 @@ class _QueueBackend:
             all_files=tuple((f['index'], f['name'], f['size']) for f in files),
             file_progress={f['index']: f['progress'] for f in files},
             client_complete=row.snapshot['is_final'],
+            sequential=row.snapshot['sequential'],
+            first_last=row.snapshot['first_last'],
         )
 
     def current(self):
@@ -191,7 +196,10 @@ class InspectWorker(Worker):
     def _make_inspection(self, run, initial_state=None):
         torrent = TorrentInfo(run.hash, run.name, run.magnet, run.meta)
         backend = _QueueBackend(run, self.session, self.save_dir)
-        return Inspection(torrent, backend, initial_state=initial_state, checkpoint=run.saved_state)
+        return Inspection(
+            torrent, backend, initial_state=initial_state, checkpoint=run.saved_state,
+            sequential=self.queue.sequential, first_last=self.queue.first_last,
+        )
 
     def _next(self):
         with self.session.begin() as s:
@@ -218,6 +226,7 @@ class InspectWorker(Worker):
         if not isinstance(decision, Accept):
             raise TypeError("Inspector must return Accept or Reject")
         validate_decision(decision, job.files)
+        sequential, first_last = job._preferences(decision.sequential, decision.first_last)
         run = job._backend.run
         run.check()
         _update_inspection(
@@ -226,6 +235,8 @@ class InspectWorker(Worker):
             inspection=InspectionResult.CLEARED,
             process_data=decision.data,
             select_files=[f.index for f in decision.files],
+            sequential=sequential,
+            first_last=first_last,
             selection_version=Torrent.selection_version + 1,
             snapshot=None,
             owner_id=None,

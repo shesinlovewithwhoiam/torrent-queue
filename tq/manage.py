@@ -118,10 +118,15 @@ class TorrentManager:
         enabled = {f['index'] for f in files if f['priority'] > 0}
         enable = sorted(wanted - enabled)
         disable = sorted(enabled - wanted)
+        sequential_changed = t['seq_dl'] != db_t.sequential
+        first_last_changed = t['f_l_piece_prio'] != db_t.first_last
         if enable or disable:
             updates.select.append((db_t.hash, enable, disable))
-            return False
-        return True
+        if sequential_changed:
+            updates.toggle_sequential.append(db_t.hash)
+        if first_last_changed:
+            updates.toggle_first_last.append(db_t.hash)
+        return not (enable or disable or sequential_changed or first_last_changed)
 
     @staticmethod
     def _is_complete(db_t, t):
@@ -148,7 +153,10 @@ class TorrentManager:
         fields = ('index', 'name', 'size', 'progress', 'priority')
         files = [{key: f[key] for key in fields} for f in t['files']]
         files.sort(key=lambda f: f['index'])
-        snapshot = {'files': files, 'is_final': complete}
+        snapshot = {
+            'files': files, 'is_final': complete,
+            'sequential': t['seq_dl'], 'first_last': t['f_l_piece_prio'],
+        }
         if snapshot != db_t.snapshot:
             db_t.snapshot = snapshot
             db_t.update_num += 1
@@ -347,6 +355,7 @@ class TorrentManager:
                     t.reason = None
                     t.snapshot = t.inspection = None
                     t.select_files = None
+                    t.sequential = t.first_last = None
                     t.process_data = None
 
                     t.pending_cleanup = None

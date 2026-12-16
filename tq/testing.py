@@ -87,6 +87,8 @@ class _TestBackend:
         self.file_progress = {i: float(i in paths) for i, _, _ in all_files}
         self.enabled_ids = frozenset(self.file_progress)
         self.selection_version = 0
+        self.sequential = False
+        self.first_last = False
         self.checkpoint = None
 
     def current(self):
@@ -96,12 +98,16 @@ class _TestBackend:
             selection_version=self.selection_version,
             update_num=self.selection_version,
             enabled_ids=self.enabled_ids,
+            sequential=self.sequential,
+            first_last=self.first_last,
             all_files=self.all_files,
             file_progress=self.file_progress,
             client_complete=self.enabled_ids.issubset(self.paths),
         )
 
-    def request(self, ids):
+    def request(self, ids, sequential, first_last):
+        self.sequential = sequential
+        self.first_last = first_last
         self.enabled_ids = frozenset(ids)
         self.selection_version += 1
         return self.selection_version, None

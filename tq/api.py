@@ -147,12 +147,26 @@ def _validate_cleanup(cleanup):
         raise ValueError("cleanup must be 'keep' or 'delete'")
 
 
+def _validate_preferences(sequential, first_last):
+    for name, value in (("sequential", sequential), ("first_last", first_last)):
+        if value is not None and not isinstance(value, bool):
+            raise TypeError(f"{name} must be a boolean or None")
+
+
 @dataclass(frozen=True, init=False)
 class Accept:
     files: tuple[File, ...]
     data: dict
+    sequential: bool | None
+    first_last: bool | None
 
-    def __init__(self, files: Iterable[File], *, data: dict | None = None):
+    def __init__(
+        self, files: Iterable[File], *, data: dict | None = None,
+        sequential: bool | None = None, first_last: bool | None = None,
+    ):
+        _validate_preferences(sequential, first_last)
+        object.__setattr__(self, "sequential", sequential)
+        object.__setattr__(self, "first_last", first_last)
         object.__setattr__(self, "files", _normalize_files(files))
         object.__setattr__(self, "data", _optional_json_dict(data))
 

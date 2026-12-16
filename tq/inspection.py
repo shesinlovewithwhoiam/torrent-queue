@@ -6,7 +6,7 @@ from numbers import Real
 from threading import current_thread
 from time import monotonic
 
-from .api import File, FileProgress, LocalFile, Progress, _normalize_files, _validate_json_dict
+from .api import File, FileProgress, LocalFile, Progress, _normalize_files, _validate_json_dict, _validate_preferences
 from .exceptions import SelectionError
 
 
@@ -15,13 +15,15 @@ def _encode(state):
 
 
 class Inspection:
-    def __init__(self, torrent, backend, *, initial_state=None, checkpoint=None):
+    def __init__(self, torrent, backend, *, initial_state=None, checkpoint=None, sequential=False, first_last=False):
         backend.check_active()
         status = backend.current()
 
         self._thread = current_thread()
         self._backend = backend
         self._torrent = torrent
+        self._default_sequential = sequential
+        self._default_first_last = first_last
 
         source = initial_state if checkpoint is None else checkpoint
         self._state = {} if source is None else deepcopy(source)
@@ -33,7 +35,9 @@ class Inspection:
         )
         self._by_index = {file.index: file for file in self._files}
         enabled = tuple(self._by_index[i] for i in sorted(status.enabled_ids))
-        self._selection = Selection(self, status.attempt_id, status.selection_version, enabled)
+        self._selection = Selection(
+            self, status.attempt_id, status.selection_version, enabled, status.sequential, status.first_last,
+        )
 
     @property
     def torrent(self):
@@ -82,8 +86,19 @@ class Inspection:
             self._backend.sleep_until(deadline)
             self.check_cancelled()
 
-    def select(self, files: Iterable[File]) -> "Selection":
+    def _preferences(self, sequential, first_last):
+        return (
+            self._default_sequential if sequential is None else sequential,
+            self._default_first_last if first_last is None else first_last,
+        )
+
+    def select(
+        self, files: Iterable[File], *,
+        sequential: bool | None = None, first_last: bool | None = None,
+    ) -> "Selection":
         self._check_thread()
+        _validate_preferences(sequential, first_last)
+        sequential, first_last = self._preferences(sequential, first_last)
 
         files = _normalize_files(files)
         for file in files:
@@ -92,14 +107,14 @@ class Inspection:
 
         current = self.selection
         status = current._get_new_status()
-        if files == current.files:
+        if files == current.files and sequential == current.sequential and first_last == current.first_last:
             return current
 
         backend = self._backend
         ids = tuple(file.index for file in files)
         self._selection = None
-        selection_version, deadline = backend.request(ids)
-        pending = Selection(self, current._attempt_id, selection_version, files)
+        selection_version, deadline = backend.request(ids, sequential, first_last)
+        pending = Selection(self, current._attempt_id, selection_version, files, sequential, first_last)
 
         while True:
             status = backend.wait_change(status.update_num, deadline)
@@ -112,16 +127,26 @@ class Inspection:
 
 
 class Selection:
-    def __init__(self, job, attempt_id, selection_version, files):
+    def __init__(self, job, attempt_id, selection_version, files, sequential, first_last):
         self._job = job
         self._attempt_id = attempt_id
         self._selection_version = selection_version
         self._files = files
+        self._sequential = sequential
+        self._first_last = first_last
         self._ids = frozenset(file.index for file in files)
 
     @property
     def files(self):
         return self._files
+
+    @property
+    def sequential(self):
+        return self._sequential
+
+    @property
+    def first_last(self):
+        return self._first_last
 
     def _matches(self, status):
         return (
@@ -129,6 +154,8 @@ class Selection:
             and status.attempt_id == self._attempt_id
             and status.selection_version == self._selection_version
             and status.enabled_ids == self._ids
+            and status.sequential == self.sequential
+            and status.first_last == self.first_last
         )
 
     def _check(self):

@@ -68,6 +68,8 @@ class Torrent(Base):
     inspection: Mapped[Optional[str]]
     
     select_files: Mapped[Optional[list]] = mapped_column(JSON)
+    sequential: Mapped[Optional[bool]]
+    first_last: Mapped[Optional[bool]]
     pending_cleanup: Mapped[Optional[str]]
 
 
