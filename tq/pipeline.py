@@ -7,7 +7,9 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 
-from .api import Decision, Done, Download, _optional_json_dict, _validate_cleanup
+from .api import Decision, Done, Download, _optional_json_dict
+from .inspection import Inspection
+from .queue import Queue
 
 
 def _validate_callback(fn: Callable | None, name: str) -> None:
@@ -36,26 +38,27 @@ def _validate_callback(fn: Callable | None, name: str) -> None:
 
 @dataclass(frozen=True, init=False)
 class Pipeline:
-    inspect: Callable[[object], Decision] | None
+    queue: Queue
+    inspect: Callable[[Inspection], Decision] | None
     process: Callable[[Download], Done] | None
-    on_stall: str
     _initial_state: dict[str, object] = field(repr=False)
 
     def __init__(
         self,
+        queue: Queue,
         *,
-        inspect: Callable[[object], Decision] | None = None,
+        inspect: Callable[[Inspection], Decision] | None = None,
         process: Callable[[Download], Done] | None = None,
         initial_state: dict | None = None,
-        on_stall: str = "keep",
     ):
+        if not isinstance(queue, Queue):
+            raise TypeError("queue must be a Queue instance")
         _validate_callback(inspect, "inspect")
         _validate_callback(process, "process")
-        _validate_cleanup(on_stall)
         template = _optional_json_dict(initial_state, field="initial_state")
+        object.__setattr__(self, "queue", queue)
         object.__setattr__(self, "inspect", inspect)
         object.__setattr__(self, "process", process)
-        object.__setattr__(self, "on_stall", on_stall)
         object.__setattr__(self, "_initial_state", template)
 
     @property

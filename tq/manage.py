@@ -10,7 +10,6 @@ from .models import (
     InspectionResult,
     set_queue_state,
 )
-from .api import _validate_cleanup
 from .client import TorrentClient, ClientUpdate
 
 
@@ -19,9 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 class TorrentManager:
-    def __init__(self, queue, *, inspect, on_stall="keep"):
-        _validate_cleanup(on_stall)
-        self.on_stall = on_stall
+    def __init__(self, queue, *, inspect):
         self.queue = queue
         self.session = queue.sessionmaker
 
@@ -91,7 +88,7 @@ class TorrentManager:
 
         if reason := self._check_dead(db_t, t):
             self._terminate(db_t, QueueState.STALLED, reason)
-            db_t.pending_cleanup = self.on_stall
+            db_t.pending_cleanup = self.queue.on_stall
         else:
             self._set_if_slow(db_t, t)
             if not t.get('files') or not self._sync_selection(db_t, t, updates):

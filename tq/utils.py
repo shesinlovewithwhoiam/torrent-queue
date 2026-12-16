@@ -1,13 +1,6 @@
 import base64
-import tomllib
 import urllib.parse
 from os import fstat
-
-
-def load_toml(path):
-    with open(path, 'rb') as f:
-        config = tomllib.load(f)
-    return config
 
 
 def get_hash(magnet):

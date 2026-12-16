@@ -6,7 +6,7 @@ import polars as pl
 from sqlalchemy import URL, create_engine, event, insert, inspect
 from sqlalchemy.orm import sessionmaker
 
-from .api import _validate_json_dict
+from .api import _validate_cleanup, _validate_json_dict
 from .client import QBittorrent
 from .models import Base, Torrent
 from .utils import get_hash
@@ -32,6 +32,7 @@ class Queue:
     recover_above: float | None = None
     dead_timeout: float | None = None
     metadata_timeout: float | None = None
+    on_stall: str = "keep"
 
     _database: tuple | None = field(default=None, init=False, repr=False)
 
@@ -40,6 +41,7 @@ class Queue:
             raise TypeError("client must be a QBittorrent instance")
         if not isinstance(self.category, str) or not self.category.strip():
             raise ValueError("category must not be blank")
+        _validate_cleanup(self.on_stall)
         if self.max_inspectors is None:
             object.__setattr__(self, "max_inspectors", self.max_active)
 
