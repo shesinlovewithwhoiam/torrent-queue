@@ -17,7 +17,6 @@ def _encode(state):
 class Inspection:
     def __init__(self, torrent, backend, *, initial_state=None, checkpoint=None, sequential=False, first_last=False):
         backend.check_active()
-        status = backend.current()
 
         self._thread = current_thread()
         self._backend = backend
@@ -34,10 +33,7 @@ class Inspection:
             for index, relative, size in sorted(backend.all_files)
         )
         self._by_index = {file.index: file for file in self._files}
-        enabled = tuple(self._by_index[i] for i in sorted(status.enabled_ids))
-        self._selection = Selection(
-            self, status.attempt_id, status.selection_version, enabled, status.sequential, status.first_last,
-        )
+        self._selection = None
 
     @property
     def torrent(self):
@@ -46,13 +42,6 @@ class Inspection:
     @property
     def files(self):
         return self._files
-
-    @property
-    def selection(self):
-        if self._selection is None:
-            self.check_cancelled()
-            raise SelectionError("No confirmed selection")
-        return self._selection
 
     @property
     def state(self) -> dict:
@@ -105,25 +94,28 @@ class Inspection:
             if self._by_index.get(file.index) is not file:
                 raise ValueError(f"File {file.index} does not belong to this inspection")
 
-        current = self.selection
-        status = current._get_new_status()
-        if files == current.files and sequential == current.sequential and first_last == current.first_last:
-            return current
+        current = self._selection
+        after_update_num = -1
+        if current is not None:
+            after_update_num = current._get_new_status().update_num
+            if files == current.files and sequential == current.sequential and first_last == current.first_last:
+                return current
 
         backend = self._backend
         ids = tuple(file.index for file in files)
         self._selection = None
-        selection_version, deadline = backend.request(ids, sequential, first_last)
-        pending = Selection(self, current._attempt_id, selection_version, files, sequential, first_last)
+        attempt_id, version, deadline = backend.request(ids, sequential, first_last)
+        pending = Selection(self, attempt_id, version, files, sequential, first_last)
 
         while True:
-            status = backend.wait_change(status.update_num, deadline)
+            status = backend.wait_change(after_update_num, deadline)
             self.check_cancelled()
             if status is None:
                 raise SelectionError("Timed out confirming file selection")
             if pending._matches(status):
                 self._selection = pending
                 return pending
+            after_update_num = status.update_num
 
 
 class Selection:
@@ -160,7 +152,7 @@ class Selection:
 
     def _check(self):
         self._job.check_cancelled()
-        if self._job.selection is not self:
+        if self._job._selection is not self:
             raise SelectionError("Selection has been replaced")
 
     def _get_new_status(self, after_update_num=None):
@@ -202,8 +194,6 @@ class Selection:
 
     def _progress(self):
         status = self._get_new_status()
-        if not self._files:
-            raise SelectionError("Cannot wait on an empty selection")
 
         while True:
             progress = self._snapshot(status)

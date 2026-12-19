@@ -85,7 +85,7 @@ class _TestBackend:
         self.all_files = all_files
         self.paths = paths
         self.file_progress = {i: float(i in paths) for i, _, _ in all_files}
-        self.enabled_ids = frozenset(self.file_progress)
+        self.enabled_ids = frozenset()
         self.selection_version = 0
         self.sequential = False
         self.first_last = False
@@ -109,7 +109,7 @@ class _TestBackend:
         self.first_last = first_last
         self.enabled_ids = frozenset(ids)
         self.selection_version += 1
-        return self.selection_version, None
+        return "fixture", self.selection_version, None
 
     def wait_change(self, after_update_num, deadline):
         if after_update_num < self.selection_version:

@@ -144,7 +144,7 @@ class _QueueBackend:
             selection_version=Torrent.selection_version + 1,
             snapshot=None,
         )
-        return version, monotonic() + self.CONFIRMATION_TIMEOUT
+        return self.run.owner_id, version, monotonic() + self.CONFIRMATION_TIMEOUT
 
     @property
     def all_files(self):
@@ -211,7 +211,7 @@ class InspectWorker(Worker):
                 s,
                 Torrent.queue_state == QueueState.ACTIVE,
                 Torrent.inspection.is_(None),
-                Torrent.snapshot.is_not(None),
+                Torrent.all_files.is_not(None),
             )
 
     def _finish(self, job, decision):
