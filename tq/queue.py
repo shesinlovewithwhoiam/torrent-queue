@@ -23,6 +23,7 @@ class Queue:
     container_save_path: str | None = None
     log_dir: str | Path | None = None
 
+    max_metadata: int | None = None
     max_inspectors: int | None = None
     sequential: bool = False
     first_last: bool = False
@@ -49,8 +50,10 @@ class Queue:
         if None in slow and slow != (None, None, None):
             raise ValueError("Set slow_below, slow_after and recover_above together")
 
-        for name in ("max_active", "max_inspectors"):
+        for name in ("max_active", "max_inspectors", "max_metadata"):
             value = getattr(self, name)
+            if name == "max_metadata" and value is None:
+                continue
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         for name in ("sequential", "first_last"):

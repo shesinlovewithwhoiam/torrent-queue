@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 
 class TorrentManager:
     def __init__(self, queue, *, inspect):
+        if inspect and queue.max_metadata is None:
+            raise ValueError("Set max_metadata when using an inspector")
+
         self.queue = queue
         self.session = queue.sessionmaker
 
@@ -40,13 +43,46 @@ class TorrentManager:
             versions = dict(session.execute(stmt).all())
             pending = set(session.scalars(select(Torrent.hash).where(Torrent.pending_cleanup.is_not(None))))
         info = list(self.client.torrents_info())
-        absent = pending.difference(t.hash for t in info)
+        in_client = {t.hash for t in info}
+        if self.inspect_enabled:
+            self._fetch_metadata(in_client)
+        absent = pending.difference(in_client)
         updates = self._update_state(info, versions)
         self.client.apply(updates)
         handled = absent.union(updates.remove, updates.delete)
         if handled:
             with self.session.begin() as session:
                 session.execute(update(Torrent).where(Torrent.hash.in_(handled)).values(pending_cleanup=None))
+
+    def _fetch_metadata(self, in_client):
+        stmt = (
+            select(Torrent)
+            .where(Torrent.queue_state == QueueState.PENDING, Torrent.all_files.is_(None))
+            .order_by(Torrent.queue_position)
+            .limit(self.queue.max_metadata)
+        )
+        timeout = self.queue.metadata_timeout
+        with self.session.begin() as session:
+            for torrent in session.scalars(stmt).all():
+                if torrent.hash in in_client:
+                    continue
+                started = torrent.metadata_started_at or datetime.datetime.now()
+                torrent.metadata_started_at = None
+                try:
+                    metadata = self.client.fetch_metadata(torrent.hash, torrent.magnet)
+                except ValueError as error:
+                    torrent.failed_during = "metadata"
+                    torrent.reason = str(error)
+                    set_queue_state(torrent, QueueState.FAILED)
+                    continue
+
+                if metadata is not None:
+                    torrent.name = metadata["name"]
+                    torrent.all_files = metadata["files"]
+                elif timeout is not None and (datetime.datetime.now() - started).total_seconds() >= timeout:
+                    self._terminate(torrent, QueueState.STALLED, f"No metadata after {timeout} seconds")
+                else:
+                    torrent.metadata_started_at = started
 
     def _update_state(self, info, versions):
         updates = ClientUpdate()
@@ -209,6 +245,7 @@ class TorrentManager:
             new = ClientState.DOWNLOADING
 
         if db_t.client_state == ClientState.NONE:
+            db_t.metadata_started_at = None
             db_t.time_began = datetime.datetime.now()
 
         if db_t.client_state != new:
@@ -313,7 +350,11 @@ class TorrentManager:
                     .order_by(Torrent.queue_position) # TODO: add ability for custom ordering
                     .limit(num_to_add)
                 )
-                updates.add.extend(AddTorrent(t.hash, t.magnet) for t in session.scalars(stmt))
+                if self.inspect_enabled:
+                    for torrent in session.scalars(stmt.where(Torrent.all_files.is_not(None))):
+                        set_queue_state(torrent, QueueState.ACTIVE)
+                else:
+                    updates.add.extend(AddTorrent(t.hash, t.magnet) for t in session.scalars(stmt))
         elif diff < 0:
             stmt = (
                 select(Torrent)

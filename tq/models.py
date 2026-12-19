@@ -25,7 +25,7 @@ class ClientState(enum.StrEnum):
 
 class QueueState(enum.StrEnum):
     PENDING = 'PENDING' # not in client yet
-    ACTIVE = 'ACTIVE' # in client and downloading
+    ACTIVE = 'ACTIVE'
     READY = 'READY' # ready to process
     PROCESSING = 'PROCESSING'
     DONE = 'DONE'
@@ -51,6 +51,7 @@ class Torrent(Base):
     client_state: Mapped[ClientState] = mapped_column(default=ClientState.NONE)
     queue_state: Mapped[QueueState] = mapped_column(default=QueueState.PENDING)
     owner_id: Mapped[Optional[str]]
+    metadata_started_at: Mapped[Optional[datetime.datetime]]
     time_began: Mapped[Optional[datetime.datetime]]
     reason: Mapped[Optional[str]]
     traceback: Mapped[Optional[str]]
@@ -91,7 +92,7 @@ class File(Base):
 
 
 STATE_CHANGE_VALID = {
-    QueueState.PENDING: {QueueState.ACTIVE},
+    QueueState.PENDING: {QueueState.ACTIVE, QueueState.STALLED, QueueState.FAILED},
     QueueState.ACTIVE: {QueueState.READY, QueueState.STALLED, QueueState.INVALID, QueueState.PENDING, QueueState.FAILED},
     QueueState.READY: {QueueState.PROCESSING, QueueState.PENDING},
     QueueState.PROCESSING: {QueueState.DONE, QueueState.FAILED, QueueState.INTERRUPTED},
