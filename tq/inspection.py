@@ -31,7 +31,7 @@ class Inspection:
 
         self._files = tuple(
             File(index, relative, size)
-            for index, relative, size in sorted(status.all_files)
+            for index, relative, size in sorted(backend.all_files)
         )
         self._by_index = {file.index: file for file in self._files}
         enabled = tuple(self._by_index[i] for i in sorted(status.enabled_ids))

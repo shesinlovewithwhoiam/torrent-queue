@@ -32,7 +32,7 @@ class ClientUpdate:
 
 
 class TorrentClient:
-    def __init__(self, queue):
+    def __init__(self, queue, *, inspect=False):
         self.category = queue.category
         self.sequential = queue.sequential
         self.first_last = queue.first_last
@@ -47,6 +47,11 @@ class TorrentClient:
             client.auth_log_in()
         except Exception as e:
             raise RuntimeError("Failed to connect to qBittorrent") from e
+
+        if inspect:
+            version = client.app_web_api_version()
+            if tuple(map(int, version.split("."))) < (2, 11, 9):
+                raise RuntimeError(f"Inspection requires qBittorrent Web API 2.11.9 or newer, found {version}")
 
         queue.save_path.mkdir(parents=True, exist_ok=True)
         save_path = queue.container_save_path or str(queue.save_path)
@@ -72,6 +77,22 @@ class TorrentClient:
             logger.warning("qBittorrent is currently adding .!qB to incomplete files, so inspectors can't open them at their path. Turn off 'Append .!qB extension to incomplete files' in download settings.")
 
         self._client = client
+
+    def fetch_metadata(self, torrent_hash, magnet):
+        metadata = self._client.torrents_fetch_metadata(source=magnet)
+        if not metadata:
+            return None
+        if metadata["infohash_v1"].lower() != torrent_hash:
+            raise ValueError(f"Metadata does not match torrent {torrent_hash}")
+
+        info = metadata["info"]
+        files = [
+            {"index": i, "name": file["path"], "size": file["length"]}
+            for i, file in enumerate(info["files"])
+        ]
+        if not files:
+            raise ValueError(f"No files in torrent {torrent_hash}")
+        return {"name": info["name"], "files": files}
 
     def torrents_info(self):
         return self._client.torrents_info(

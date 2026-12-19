@@ -22,7 +22,7 @@ class TorrentManager:
         self.queue = queue
         self.session = queue.sessionmaker
 
-        self.client = TorrentClient(queue)
+        self.client = TorrentClient(queue, inspect=inspect)
         self.running = True
 
         self.inspect_enabled = inspect
@@ -150,14 +150,15 @@ class TorrentManager:
 
     @staticmethod
     def _take_snapshot(db_t, t, complete):
-        fields = ('index', 'name', 'size', 'progress', 'priority')
-        files = [{key: f[key] for key in fields} for f in t['files']]
-        files.sort(key=lambda f: f['index'])
+        files = sorted(t['files'], key=lambda f: f['index'])
+        all_files = [{key: f[key] for key in ('index', 'name', 'size')} for f in files]
         snapshot = {
-            'files': files, 'is_final': complete,
+            'files': [{key: f[key] for key in ('index', 'progress', 'priority')} for f in files],
+            'is_final': complete,
             'sequential': t['seq_dl'], 'first_last': t['f_l_piece_prio'],
         }
-        if snapshot != db_t.snapshot:
+        if all_files != db_t.all_files or snapshot != db_t.snapshot:
+            db_t.all_files = all_files
             db_t.snapshot = snapshot
             db_t.update_num += 1
 
@@ -353,7 +354,7 @@ class TorrentManager:
                     t.dead_since = None
 
                     t.reason = None
-                    t.snapshot = t.inspection = None
+                    t.all_files = t.snapshot = t.inspection = None
                     t.select_files = None
                     t.sequential = t.first_last = None
                     t.process_data = None

@@ -1,4 +1,4 @@
 click
-qbittorrent-api
+qbittorrent-api>=2026.8.1
 polars
 sqlalchemy

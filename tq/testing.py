@@ -100,7 +100,6 @@ class _TestBackend:
             enabled_ids=self.enabled_ids,
             sequential=self.sequential,
             first_last=self.first_last,
-            all_files=self.all_files,
             file_progress=self.file_progress,
             client_complete=self.enabled_ids.issubset(self.paths),
         )

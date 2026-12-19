@@ -10,7 +10,7 @@ requires-python = ">=3.11"
 readme = "README.md"
 dependencies = [
     "click",
-    "qbittorrent-api",
+    "qbittorrent-api>=2026.8.1",
     "polars",
     "sqlalchemy",
 ]

@@ -43,6 +43,7 @@ class Torrent(Base):
     name: Mapped[Optional[str]]
     magnet: Mapped[str] = mapped_column(unique=True)
     meta: Mapped[Optional[dict]] = mapped_column(JSON)
+    all_files: Mapped[Optional[list]] = mapped_column(JSON(none_as_null=True))
     files: Mapped[List["File"]] = relationship(back_populates="torrent", cascade="all, delete-orphan")
 
 

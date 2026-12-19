@@ -146,6 +146,11 @@ class _QueueBackend:
         )
         return version, monotonic() + self.CONFIRMATION_TIMEOUT
 
+    @property
+    def all_files(self):
+        files = self._read(Torrent.all_files).all_files
+        return tuple((f['index'], f['name'], f['size']) for f in files)
+
     def _status(self, after_update_num=-1):
         changed = Torrent.update_num > after_update_num
         snapshot = case((changed, Torrent.snapshot)).label('snapshot')
@@ -160,7 +165,6 @@ class _QueueBackend:
             selection_version=row.selection_version,
             update_num=row.update_num,
             enabled_ids=frozenset(f['index'] for f in files if f['priority'] > 0),
-            all_files=tuple((f['index'], f['name'], f['size']) for f in files),
             file_progress={f['index']: f['progress'] for f in files},
             client_complete=row.snapshot['is_final'],
             sequential=row.snapshot['sequential'],
