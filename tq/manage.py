@@ -10,7 +10,7 @@ from .models import (
     InspectionResult,
     set_queue_state,
 )
-from .client import TorrentClient, ClientUpdate
+from .client import AddTorrent, ClientUpdate, TorrentClient
 
 
 logger = logging.getLogger(__name__)
@@ -76,12 +76,26 @@ class TorrentManager:
                     elif db_t.pending_cleanup == "delete":
                         updates.delete.append(db_t.hash)
 
+            if self.inspect_enabled:
+                self._start_inspected(session, in_client, updates)
             self._reset_removed(session, in_client)
             self._limit(session, updates)
             session.commit()
 
         return updates
 
+
+    def _start_inspected(self, session, in_client, updates):
+        stmt = select(
+            Torrent.hash, Torrent.magnet, Torrent.select_files, Torrent.sequential, Torrent.first_last,
+        ).where(
+            Torrent.queue_state == QueueState.ACTIVE,
+            Torrent.client_state == ClientState.NONE,
+        ).order_by(Torrent.queue_position)
+
+        for row in session.execute(stmt):
+            if row.select_files and row.hash not in in_client:
+                updates.add.append(AddTorrent(*row))
 
     def _handle_queued(self, session, db_t, t, updates):
         result = db_t.inspection
@@ -194,15 +208,16 @@ class TorrentManager:
         else:
             new = ClientState.DOWNLOADING
 
+        if db_t.client_state == ClientState.NONE:
+            db_t.time_began = datetime.datetime.now()
+
         if db_t.client_state != new:
             level = logging.WARNING if new == ClientState.ERRORED else logging.INFO
             logger.log(level, f"Client state of {db_t}: {db_t.client_state} -> {new} ({torrent.state})")
             db_t.client_state = new
 
-        # torrent was just added to client
         if db_t.queue_state == QueueState.PENDING:
             set_queue_state(db_t, QueueState.ACTIVE)
-            db_t.time_began = datetime.datetime.now()
 
     def _set_name(self, db_t, t):
         if db_t.name != t.name:
@@ -298,7 +313,7 @@ class TorrentManager:
                     .order_by(Torrent.queue_position) # TODO: add ability for custom ordering
                     .limit(num_to_add)
                 )
-                updates.add.extend((t.hash, t.magnet) for t in session.scalars(stmt))
+                updates.add.extend(AddTorrent(t.hash, t.magnet) for t in session.scalars(stmt))
         elif diff < 0:
             stmt = (
                 select(Torrent)
@@ -320,7 +335,7 @@ class TorrentManager:
                 and_(
                     Torrent.queue_state == QueueState.ACTIVE,
                     or_(
-                        Torrent.client_state.in_([ClientState.COMPLETED, ClientState.ERRORED]),
+                        Torrent.client_state.in_([ClientState.NONE, ClientState.COMPLETED, ClientState.ERRORED]),
                         and_(Torrent.client_state == ClientState.DOWNLOADING, ~Torrent.is_slow),
                     ),
                 ),
@@ -332,7 +347,8 @@ class TorrentManager:
 
     def _reset_removed(self, session, in_client):
             stmt = select(Torrent).where(
-                Torrent.queue_state.in_([QueueState.ACTIVE, QueueState.READY])
+                Torrent.queue_state.in_([QueueState.ACTIVE, QueueState.READY]),
+                Torrent.client_state != ClientState.NONE,
             )
             in_db_torrents = list(session.scalars(stmt))
 

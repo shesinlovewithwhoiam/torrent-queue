@@ -20,8 +20,17 @@ class QBittorrent:
 
 
 @dataclass
+class AddTorrent:
+    hash: str
+    magnet: str
+    file_ids: list[int] | None = None
+    sequential: bool | None = None
+    first_last: bool | None = None
+
+
+@dataclass
 class ClientUpdate:
-    add: list[tuple[str, str]] = field(default_factory=list)
+    add: list[AddTorrent] = field(default_factory=list)
     pause: list[str] = field(default_factory=list)
     resume: list[str] = field(default_factory=list)
     delete: list[str] = field(default_factory=list)
@@ -101,18 +110,43 @@ class TorrentClient:
         )
 
     def apply(self, updates):
-        if updates.add:
-            hashes = [torrent_hash for torrent_hash, _ in updates.add]
+        batch = [t for t in updates.add if t.file_ids is None]
+        hashes = [t.hash for t in batch]
+        if batch:
             logger.info(f"Adding {len(hashes)} torrents to client: {hashes}")
             self._client.torrents_add(
-                urls=[magnet for _, magnet in updates.add],
+                urls=[t.magnet for t in batch],
                 category=self.category,
                 use_auto_torrent_management=True,
                 is_sequential_download=self.sequential,
                 is_first_last_piece_priority=self.first_last,
             )
+
+        for torrent in updates.add:
+            if torrent.file_ids is None:
+                continue
+            metadata = self.fetch_metadata(torrent.hash, torrent.magnet)
+            if metadata is None:
+                continue
+
+            wanted = set(torrent.file_ids)
+            priorities = [int(f["index"] in wanted) for f in metadata["files"]]
+            if not wanted or sum(priorities) != len(wanted):
+                raise ValueError(f"Invalid file selection for {torrent.hash}")
+
+            self._client.torrents_add(
+                urls=torrent.magnet,
+                category=self.category,
+                use_auto_torrent_management=True,
+                file_priorities=priorities,
+                is_sequential_download=torrent.sequential,
+                is_first_last_piece_priority=torrent.first_last,
+            )
+            hashes.append(torrent.hash)
+
+        if hashes:
             self._client.torrents_set_share_limits(
-                torrent_hashes=[torrent_hash for torrent_hash, _ in updates.add],
+                torrent_hashes=hashes,
                 ratio_limit=0,
                 seeding_time_limit=0,
                 inactive_seeding_time_limit=-1,
