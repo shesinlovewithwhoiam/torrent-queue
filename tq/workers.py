@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Optional
 from uuid import uuid4
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, func, select, update
 
 from .api import (
     Accept, Download, File, LocalFile, Reject, Torrent as TorrentInfo,
@@ -206,12 +206,18 @@ class InspectWorker(Worker):
         )
 
     def _next(self):
+        running_inspections = (
+            select(func.count())
+            .where(Torrent.queue_state == QueueState.ACTIVE, Torrent.owner_id.is_not(None))
+            .scalar_subquery()
+        )
         with self.session.begin() as s:
             return self._claim_next(
                 s,
                 Torrent.queue_state == QueueState.ACTIVE,
                 Torrent.inspection.is_(None),
                 Torrent.all_files.is_not(None),
+                running_inspections < self.queue.max_inspectors,
             )
 
     def _finish(self, job, decision):
